@@ -8,11 +8,10 @@ import atexit
 import os
 import threading
 import sys
-import re
 from asyncio import CancelledError
 from time import sleep
 from typing import Union, Optional
-from utils import get_connection_error_message, logger, BLUETOOTH_FORCE_RESET_BLE_STACK
+from utils import get_connection_error_message, logger, BLUETOOTH_FORCE_RESET_BLE_STACK, capture_raw_data
 from utils_ble import restart_ble_hardware_and_bluez_driver
 from bleak import BleakClient, BleakScanner, BLEDevice
 from bleak.exc import BleakDBusError
@@ -30,6 +29,47 @@ BLE_CHARACTERISTICS_RX_UUID_ALT = "0000fff1-0000-1000-8000-00805f9b34fb"
 
 MIN_RESPONSE_SIZE = 6
 MAX_RESPONSE_SIZE = 256
+
+
+def get_hciattach_cmdline(proc_path: str = "/proc") -> Optional[str]:
+    """
+    Get the command line of the running hciattach process.
+
+    Reads /proc directly instead of running "ps -ww | grep hciattach | grep -v grep", which
+    forks a shell from this multithreaded process, twice per call.
+
+    The process is identified by /proc/PID/comm, which is the name of the executable and
+    cannot be set by the process itself. Matching on the command line instead would also
+    match anything that merely mentions hciattach, such as a monitoring script or a shell
+    running a command with that name in it.
+
+    :param proc_path: path of the proc filesystem, only overridden by the tests
+    :return: the full command line of hciattach or None, if it is not running
+    """
+    try:
+        entries = os.listdir(proc_path)
+    except OSError:
+        return None
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+
+        try:
+            with open(os.path.join(proc_path, entry, "comm"), encoding="utf-8") as comm_file:
+                if comm_file.read().strip() != "hciattach":
+                    continue
+
+            with open(os.path.join(proc_path, entry, "cmdline"), "rb") as cmdline_file:
+                arguments = [argument.decode("utf-8", "replace") for argument in cmdline_file.read().split(b"\0") if argument]
+        except OSError:
+            # the process exited between listing /proc and reading it
+            continue
+
+        if arguments:
+            return " ".join(arguments)
+
+    return None
 
 
 class LltJbd_Ble(LltJbd):
@@ -59,17 +99,15 @@ class LltJbd_Ble(LltJbd):
 
         self.hci_uart_ok = True
         if not os.path.isfile("/tmp/dbus-blebattery-hciattach"):
-            execfile = open("/tmp/dbus-blebattery-hciattach", "w")
-            execpath = os.popen("ps -ww | grep hciattach | grep -v grep").read()
-            execpath = re.search("/usr/bin/hciattach.+", execpath)
-            execfile.write(execpath.group())
-            execfile.close()
-        else:
-            execpath = os.popen("ps -ww | grep hciattach | grep -v grep").read()
-            if not execpath:
-                execfile = open("/tmp/dbus-blebattery-hciattach", "r")
-                os.system(execfile.readline())
+            execpath = get_hciattach_cmdline()
+            if execpath:
+                execfile = open("/tmp/dbus-blebattery-hciattach", "w")
+                execfile.write(execpath)
                 execfile.close()
+        elif get_hciattach_cmdline() is None:
+            execfile = open("/tmp/dbus-blebattery-hciattach", "r")
+            os.system(execfile.readline())
+            execfile.close()
 
         logger.info("Init of LltJbd_Ble at " + address)
 
@@ -246,6 +284,7 @@ class LltJbd_Ble(LltJbd):
 
     def _rx_callback(self, sender, rx: bytearray):
         """Persistent BLE notification callback"""
+        capture_raw_data(self.address, "rx", rx)
         self.response_buffer.extend(rx)
         if len(self.response_buffer) >= 4:
             length = self.response_buffer[self.LENGTH_POS]
@@ -276,6 +315,7 @@ class LltJbd_Ble(LltJbd):
         self.response_future = self.bt_loop.create_future()
 
         # Send command
+        capture_raw_data(self.address, "tx", command)
         await self.bt_client.write_gatt_char(tx_uuid, command, False)
 
         try:

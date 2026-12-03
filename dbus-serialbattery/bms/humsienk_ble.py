@@ -1,37 +1,239 @@
 # -*- coding: utf-8 -*-
 
+"""HumsiENK BLE battery driver.
+
+Read-only driver for HumsiENK BLE batteries, using the existing
+utils_ble.Syncron_Ble helper for BLE I/O.
+
+The HumsiENK BLE wire protocol — GATT service / characteristic UUIDs,
+[0xAA, CMD, LEN, DATA, CHK_LO, CHK_HI] frame format, command codes,
+register maps for the 0x21 / 0x20 / 0x22 / 0x58 responses, and the
+operation_status bit definitions — is documented in the aiobmsble
+project:
+
+  https://github.com/patman15/aiobmsble/blob/main/docs/humsienk_bms.md
+  https://github.com/patman15/aiobmsble/blob/main/aiobmsble/bms/humsienk_bms.py
+
+The same protocol was contributed to aiobmsble in parallel with this
+driver; the two implementations decode the same frames. This driver
+exists for users who want a standalone driver via the serialbatteries
+Syncron_Ble path while the aiobmsble integration in serialbatteries is
+being worked through separately.
+"""
+
 from battery import Battery, Cell
+from collections import deque
+from utils import logger, capture_raw_data, USE_BMS_DVCC_VALUES
+from utils_ble import BLE_ESTABLISH_TIMEOUT, BLE_RELEASE_TIMEOUT, Syncron_Ble
+import asyncio
+import sys
+import threading
 import time
-import json
-import os
-from utils_ble import Syncron_Ble
-from utils import logger, BATTERY_CAPACITY, MAX_BATTERY_CHARGE_CURRENT, MAX_BATTERY_DISCHARGE_CURRENT
+
+
+class HumsiENK_Syncron_Ble(Syncron_Ble):
+    """Syncron_Ble adapted to a BMS that streams notifications.
+
+    Syncron_Ble is built for request/response BMS: it keeps a single
+    response slot (response_data) that the next notification overwrites.
+    The HumsiENK BMS instead streams frames continuously once the vendor
+    handshake has been sent, and one logical frame regularly spans several
+    notifications, so this subclass adds:
+
+      - a notification queue, so no chunk is lost between poll cycles
+      - live `connected` tracking, so the driver only writes to the
+        characteristic while the link is actually up (the stock class sets
+        `connected` once, in __init__, from the initial 10 s wait)
+      - a data watchdog: because notifications are unsolicited, a link can
+        stay "connected" while the stream is dead, and only a reconnect
+        recovers it (Jkbms_Ble handles the same failure by resetting the
+        BLE stack after 30 s without data)
+
+    The connect and teardown deadlines are the ones Syncron_Ble itself uses
+    (BLE_ESTABLISH_TIMEOUT / BLE_RELEASE_TIMEOUT), not local copies, so this
+    override does not fork the base class's deadline policy.
+    """
+
+    # Longest silence tolerated on an established link before it is dropped
+    # so the Syncron_Ble reconnect loop can rebuild it.
+    WATCHDOG_TIMEOUT = 180.0
+
+    def __init__(self, *args, **kwargs):
+        self._notification_queue = deque(maxlen=256)
+        self._notification_signal = threading.Condition()
+        self._watchdog_last_fed = time.time()
+        super().__init__(*args, **kwargs)
+
+    def feed_watchdog(self) -> None:
+        self._watchdog_last_fed = time.time()
+
+    def get_notification(self, timeout: float = 0.0):
+        """Pop the next queued notification chunk, waiting up to timeout seconds."""
+        with self._notification_signal:
+            if not self._notification_queue and timeout > 0:
+                self._notification_signal.wait(timeout)
+            if self._notification_queue:
+                return self._notification_queue.popleft()
+        return None
+
+    def notify_read_callback(self, sender, data: bytearray) -> None:
+        capture_raw_data(self.address, "rx", data)
+        with self._notification_signal:
+            self._notification_queue.append(bytes(data))
+            self._notification_signal.notify_all()
+        # Keep the stock request/response contract that send_data() relies on
+        if self.response_event:
+            self.response_data = data
+            self.response_event.set()
+
+    # How often supervision re-checks the conditions that have no callback.
+    # The link drop and the data watchdog are both awaited, so this is a
+    # safety net rather than a poll; it replaced a 0.1s spin that cost ten
+    # timer wakeups a second per battery for the life of every connection.
+    SUPERVISION_RECHECK = 5.0
+
+    # set per connection in connect_to_bms; class defaults so a callback
+    # arriving before or after one cannot fault
+    _link_down = None
+    _link_down_loop = None
+
+    # Consecutive failed connect attempts, reset by the next success. The
+    # reconnect loop retries indefinitely, so a pack that is out of range
+    # would otherwise log a failure on every attempt for as long as it is
+    # away. The first failure of an outage is the one worth reading; the rest
+    # repeat it.
+    _connect_failures = 0
+
+    def client_disconnected(self, client):
+        """Log the disconnect, and wake supervise_link, which waits on an event."""
+        super(HumsiENK_Syncron_Ble, self).client_disconnected(client)
+        event, loop = self._link_down, self._link_down_loop
+        if event is None or loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # loop already closed; the link is over either way
+            pass
+
+    async def supervise_link(self):
+        """Wait for the link to end, instead of polling for it.
+
+        Ends on a disconnect (awaited on an event), on the data watchdog
+        expiring, on the main thread going away, or on a disconnect whose
+        callback never fired - the last two have no callback, so they are
+        re-checked on a coarse timeout. The watchdog wakes exactly when it
+        is due rather than being sampled ten times a second.
+        """
+        while True:
+            timeout = self.SUPERVISION_RECHECK
+            if self.connected:
+                remaining = self.WATCHDOG_TIMEOUT - (time.time() - self._watchdog_last_fed)
+                if remaining <= 0:
+                    logger.error(f"HumsiENK: no data for {self.WATCHDOG_TIMEOUT:.0f} s on an open link, dropping it to reconnect")
+                    return
+                timeout = min(remaining, self.SUPERVISION_RECHECK)
+            try:
+                await asyncio.wait_for(self._link_down.wait(), timeout=timeout)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if not self.main_thread.is_alive() or not self.client.is_connected:
+                return
+
+    async def connect_to_bms(self, address):
+        # one event per connection: a stale set() from the previous link must
+        # not end this one's supervision immediately
+        self._link_down = asyncio.Event()
+        self._link_down_loop = asyncio.get_running_loop()
+        self.client = self.backend.create_client(address, self.client_disconnected)
+        try:
+            # The reconnect loop in async_main only turns while this returns, so
+            # neither the connect nor the teardown may await without a bound: a
+            # single stalled D-Bus call would otherwise park reconnection for good.
+            self.client = await asyncio.wait_for(
+                self.backend.establish(self.client, address, self.read_characteristic, self.notify_read_callback), timeout=BLE_ESTABLISH_TIMEOUT
+            )
+            self.feed_watchdog()
+            self.connected = True
+            self._connect_failures = 0
+            # No link-up report here: utils_ble logs the first connection and
+            # each recovery through the backend's connected callback, which the
+            # base class wires when it builds the backend (_new_backend), so
+            # this override gets both without doing anything.
+        except Exception as e:
+            self._connect_failures += 1
+            # Logged once per outage, at INFO so default logging shows it.
+            # Keep the wording: log monitoring may search for it.
+            if self._connect_failures == 1:
+                logger.info(f"Failed when trying to connect: {e}")
+            else:
+                logger.debug(f"Failed when trying to connect: {e} (attempt {self._connect_failures})")
+            return False
+        finally:
+            self.ble_connection_ready.set()
+            try:
+                if self.client:
+                    await self.supervise_link()
+            finally:
+                self.connected = False
+                if self.client:
+                    try:
+                        await asyncio.wait_for(self.backend.release(self.client), timeout=BLE_RELEASE_TIMEOUT)
+                    except Exception as e:
+                        logger.debug(f"HumsiENK: releasing the connection failed: {repr(e)}")
 
 
 class HumsiENK_Ble(Battery):
     BATTERYTYPE = "HumsiENK BLE"
 
-    # BLE Service and Characteristic UUIDs
-    # Note: RX/TX from OUR perspective (app/driver), not device perspective
+    # BLE service and characteristic UUIDs (RX/TX named from the driver's
+    # perspective, not the device's)
     BLE_SERVICE_UUID = "00000001-0000-1000-8000-00805f9b34fb"
-    BLE_RX_UUID = "00000003-0000-1000-8000-00805f9b34fb"  # We receive notifications here (notify property)
-    BLE_TX_UUID = "00000002-0000-1000-8000-00805f9b34fb"  # We write commands here (write property)
+    BLE_RX_UUID = "00000003-0000-1000-8000-00805f9b34fb"  # notifications arrive here
+    BLE_TX_UUID = "00000002-0000-1000-8000-00805f9b34fb"  # commands are written here
 
-    # Protocol command constants
-    CMD_HANDSHAKE = 0x00          # Initial handshake/connection
-    CMD_STATUS = 0x20             # Operating status (FETs, temps, runtime)
-    CMD_BATTERY_INFO = 0x21       # Battery info (voltage, current, SOC, SOH, capacity, cycles)
-    CMD_CELL_VOLTAGES = 0x22      # Individual cell voltages
-    CMD_FET_CHARGE = 0x50         # Charge FET control (data: [0]=off, [1]=on)
-    CMD_FET_DISCHARGE = 0x51      # Discharge FET control (data: [0]=off, [1]=on)
-    CMD_BALANCE = 0x52            # Balance control (data: [0]=off, [1]=on)
-    CMD_CLEAR_STATUS = 0x53       # Clear error status
-    CMD_CONFIG = 0x58             # Configuration parameters
-    CMD_VERSION = 0xF5            # Firmware version (ASCII string)
-    
-    # Protocol framing bytes
-    FRAME_START = 0xAA            # Command frame start byte
-    FRAME_RESPONSE = 0xAA         # Response frame start byte (same as command, confirmed from live device)
+    # Protocol command codes
+    CMD_HANDSHAKE = 0x00  # starts the notification stream
+    CMD_STATUS = 0x20  # operating status (FETs, protections, balancing)
+    CMD_BATTERY_INFO = 0x21  # voltage, current, SOC, SOH, capacity, cycles, temperatures
+    CMD_CELL_VOLTAGES = 0x22  # individual cell voltages
+    CMD_CONFIG = 0x58  # configuration (cell count, capacity, protection limits)
+    CMD_VERSION = 0xF5  # firmware version (ASCII)
+
+    FRAME_START = 0xAA
+    MAX_FRAME_DATA_LENGTH = 200
+
+    # Data older than this counts as a refresh failure, so the framework's
+    # normal disconnect handling engages instead of the driver republishing
+    # values the radio never delivered. Jkbms_Ble reports stale data on the
+    # same threshold.
+    DATA_FRESHNESS_SECONDS = 15.0
+
+    # The vendor app requests all three data commands every 3 s.
+    POLL_INTERVAL_SECONDS = 3.0
+
+    # Shortest interval between handshake re-sends while the stream is starved.
+    HANDSHAKE_RETRY_SECONDS = 30.0
+
+    # Consecutive re-sends that still count as an ordinary radio mute. The
+    # characterised mutes are 10-15 s and a re-send needs 15 s of silence, so
+    # one is routine. A second means 45 s without data on an open link, which
+    # is a different condition - the pack is there and not answering - and is
+    # said once at INFO rather than on every re-send after it. The 180 s
+    # watchdog covers the case where it never recovers.
+    HANDSHAKE_QUIET_RESENDS = 1
+
+    # How long a single request waits for its response.
+    REQUEST_TIMEOUT_SECONDS = 3.0
+
+    # Budget for the whole data phase of test_connection, from the handshake to
+    # the last response. A BMS that is streaming answers a burst of commands in
+    # well under a second, so anything still unanswered when this expires is not
+    # coming, and the only thing more waiting achieves is keeping the D-Bus
+    # service from existing - during which the rest of the bus sees the battery
+    # as absent rather than as merely unresponsive.
+    STARTUP_TIMEOUT_SECONDS = 10.0
 
     def __init__(self, port, baud, address):
         super(HumsiENK_Ble, self).__init__(port, baud, address)
@@ -39,50 +241,14 @@ class HumsiENK_Ble(Battery):
         self.address = address
         self.poll_interval = 1000
         self.ble_handle = None
-        self._rx_buffer = bytearray()  # Receive buffer for assembling frames
-        self._min_response_len = 5  # Minimum: [0xAA, CMD, LEN, CHK_LO, CHK_HI] = 5 bytes (zero data)
-        self._last_frame_time = 0.0
-        self._last_trigger_time = 0.0  # Unified polling timer (all cmds every 3s)
-        self._last_heartbeat_log = 0.0
-        self._last_update_log_time = 0.0
-        # Wake-up trigger backoff tracking
-        self._wake_trigger_attempt = 0  # Track which wake-up attempt we're on
-        self._wake_trigger_next_time = 0.0  # When to send the next wake-up trigger
-        self._connection_start_time = 0.0  # Track when current connection started
-        # Safe defaults until parsed from BMS (avoid div-by-zero in D-Bus publishing)
-        # Start with 4 cells for this pack; we'll auto-detect real count from frames
-        self.cell_count = 4
-        self.capacity = BATTERY_CAPACITY if BATTERY_CAPACITY is not None else 0
-        # Seed sane max currents so base control logic doesn't collapse to zero
-        self.max_battery_charge_current = MAX_BATTERY_CHARGE_CURRENT
-        self.max_battery_discharge_current = MAX_BATTERY_DISCHARGE_CURRENT
-        # Pre-initialize cells and basic values to prevent internal calculation errors
-        if len(self.cells) == 0:
-            for _ in range(self.cell_count):
-                self.cells.append(Cell(False))
-        for c in range(len(self.cells)):
-            self.cells[c].voltage = 3.4
-        self.voltage = round(self.cell_count * 3.4, 2)
-        self.current = 0.0
-        self.soc = 50
-        # Default to allowed until proven otherwise (BMS doesn't expose FET bits here)
-        self.charge_fet = True
-        self.discharge_fet = True
-        # Optional extras
-        self.heater_on = None
-        # State persistence — RAM cache updated every cycle, disk flush every 15 min or on shutdown
-        self._state_file = f"/data/serialbattery_state_{self.address.replace(':', '_').lower()}.json"
-        self._ram_state = {}  # In-memory snapshot of last good data
-        self._last_disk_flush = 0.0
-        self._disk_flush_interval = 900.0  # Flush to /data/ every 15 minutes
-        self._last_reconnect_attempt = 0.0  # Track last reconnection attempt
-        self._reconnect_cooldown = 120.0  # Start with 2 minutes between reconnection attempts (was 30s)
-        self._reconnecting_in_progress = False  # Flag to prevent Bleak operations during scan/reconnect
-        self._reconnect_failure_count = 0  # Track consecutive failures for exponential backoff
-        self._max_reconnect_attempts = 3  # Max consecutive attempts before longer backoff
-        self._load_cached_state()  # Load previous state on init (any age)
-        import atexit
-        atexit.register(self._flush_state_to_disk)
+        self.history.exclude_values_to_calculate = ["charge_cycles"]
+        self._rx_buffer = bytearray()
+        self._last_frame_time = 0.0  # last checksum-verified frame from the radio
+        self._last_poll_time = 0.0
+        self._last_handshake_time = 0.0
+        self._handshake_resends = 0  # consecutive; reset by the first frame back
+        self._deadline = None  # caps a run of requests, see _request()
+
         logger.info("Init of HumsiENK_Ble at " + address)
 
     def connection_name(self) -> str:
@@ -94,1160 +260,527 @@ class HumsiENK_Ble(Battery):
     def unique_identifier(self) -> str:
         return self.address
 
-    def _load_cached_state(self):
-        """Load previously saved battery state from /data/.
-        
-        Always load regardless of age — old real data is better than
-        hardcoded defaults.  Defaults (3.4 V/cell, 50 % SOC) are only
-        used on the very first start when no state file exists.
+    def test_connection(self):
+        """
+        Connect, start the notification stream and wait for real data.
+
+        Return True if success, False for failure
+        """
+        result = False
+        try:
+            self.ble_handle = HumsiENK_Syncron_Ble(self.address, read_characteristic=self.BLE_RX_UUID, write_characteristic=self.BLE_TX_UUID)
+
+            if not self.ble_handle.connected:
+                logger.error("HumsiENK_Ble: could not connect to " + self.address)
+                return False
+
+            # One budget for the whole exchange below, so that four requests
+            # against a link that is up but silent cost STARTUP_TIMEOUT_SECONDS
+            # in total instead of four separate timeouts one after the other.
+            self._deadline = time.time() + self.STARTUP_TIMEOUT_SECONDS
+
+            # The BMS stays silent until the handshake is sent
+            self._send_command(self.CMD_HANDSHAKE)
+            self._last_handshake_time = time.time()
+
+            # Cell voltages carry the cell count, so ask for them first
+            result = self._request(self.CMD_CELL_VOLTAGES)
+            result = result and self._request(self.CMD_BATTERY_INFO)
+            result = result and self.get_settings()
+
+        except Exception:
+            (
+                exception_type,
+                exception_object,
+                exception_traceback,
+            ) = sys.exc_info()
+            file = exception_traceback.tb_frame.f_code.co_filename
+            line = exception_traceback.tb_lineno
+            logger.error(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
+            result = False
+
+        finally:
+            self._deadline = None
+
+        return result
+
+    def get_settings(self):
+        """
+        Capacity, cell count and the charge/discharge limits come from the BMS
+        configuration frame, the firmware version from the version frame.
+
+        Return True if success, False for failure
+        """
+        result = self._request(self.CMD_CONFIG)
+        self._request(self.CMD_VERSION)
+        return result
+
+    def refresh_data(self):
+        """
+        Read everything the BMS has streamed since the last cycle and ask for
+        the next round of data.
+
+        Return True if success, False for failure
         """
         try:
-            if not os.path.exists(self._state_file):
-                logger.info("HumsiENK: No saved state file, using startup defaults")
-                return
-            with open(self._state_file, 'r') as f:
-                self._ram_state = json.load(f)
-            age = time.time() - self._ram_state.get('timestamp', 0)
-            logger.info(f"HumsiENK: Loaded saved state ({age:.0f}s old)")
-            self._restore_from_ram_state()
-        except Exception as e:
-            logger.debug(f"HumsiENK: Could not load cached state: {e}")
+            self._read_frames()
 
-    def _restore_from_ram_state(self):
-        """Apply values from _ram_state onto self."""
-        try:
-            if 'voltage' in self._ram_state:
-                self.voltage = self._ram_state['voltage']
-            if 'current' in self._ram_state:
-                self.current = self._ram_state['current']
-            if 'soc' in self._ram_state:
-                self.soc = self._ram_state['soc']
-            if 'capacity' in self._ram_state:
-                self.capacity = self._ram_state['capacity']
-            if 'cells' in self._ram_state and len(self._ram_state['cells']) > 0:
-                for idx, cell_v in enumerate(self._ram_state['cells']):
-                    if idx < len(self.cells):
-                        self.cells[idx].voltage = cell_v
-        except Exception as e:
-            logger.debug(f"HumsiENK: Error restoring state: {e}")
+            now = time.time()
+            stale_seconds = now - self._last_frame_time
 
-    def _update_ram_state(self):
-        """Snapshot current values into RAM (called every refresh cycle)."""
-        self._ram_state = {
-            'timestamp': time.time(),
-            'voltage': self.voltage if self.voltage is not None else 0.0,
-            'current': self.current if self.current is not None else 0.0,
-            'soc': self.soc if self.soc is not None else 50.0,
-            'capacity': self.capacity if self.capacity is not None else 0.0,
-            'cells': [c.voltage for c in self.cells if c.voltage is not None],
-        }
-        # Periodic flush to persistent storage
-        now = time.time()
-        if now - self._last_disk_flush >= self._disk_flush_interval:
-            self._flush_state_to_disk()
+            if self.ble_handle.connected:
+                # Syncron_Ble reconnects on its own, but the BMS only streams
+                # after a handshake and a single re-send can be lost while the
+                # BMS is still settling, so keep re-sending while starved.
+                if stale_seconds > self.DATA_FRESHNESS_SECONDS and (now - self._last_handshake_time) > self.HANDSHAKE_RETRY_SECONDS:
+                    # _last_frame_time is 0.0 until the first verified frame,
+                    # so the age is only meaningful once one has arrived -
+                    # otherwise "stale" would be measured from the epoch.
+                    if self._last_frame_time > 0.0:
+                        message = f"HumsiENK: re-sending handshake after {stale_seconds:.0f} s without data"
+                    else:
+                        message = "HumsiENK: re-sending handshake, no data since connection"
+                    self._handshake_resends += 1
+                    # said once, on the crossing, so a long starvation does not
+                    # narrate itself a line at a time
+                    if self._handshake_resends == self.HANDSHAKE_QUIET_RESENDS + 1:
+                        logger.info(message + f" ({self._handshake_resends} consecutive)")
+                    else:
+                        logger.debug(message)
+                    self._send_command(self.CMD_HANDSHAKE)
+                    self._last_handshake_time = now
 
-    def _flush_state_to_disk(self):
-        """Write RAM state to /data/ (called every 15 min and on shutdown)."""
-        if not self._ram_state:
-            return
-        try:
-            with open(self._state_file, 'w') as f:
-                json.dump(self._ram_state, f)
-            self._last_disk_flush = time.time()
-            logger.debug("HumsiENK: State flushed to disk")
+                if (now - self._last_poll_time) >= self.POLL_INTERVAL_SECONDS:
+                    self._last_poll_time = now
+                    for command in (self.CMD_BATTERY_INFO, self.CMD_STATUS, self.CMD_CELL_VOLTAGES):
+                        self._send_command(command)
+
         except Exception as e:
-            logger.debug(f"HumsiENK: Could not flush state to disk: {e}")
+            logger.warning(f"HumsiENK: refresh_data failed: {repr(e)}")
+
+        # Report only what the radio delivered: values are published as current
+        # or not at all, never republished as if they were fresh.
+        return (time.time() - self._last_frame_time) <= self.DATA_FRESHNESS_SECONDS
 
     def _build_command(self, command: int, data: list = None) -> bytes:
         """
-        Build a binary command packet according to protocol spec.
-        
-        Format: [0xAA, CMD, LEN, DATA..., CHK_LO, CHK_HI]
-        - Start byte: 0xAA
-        - Command: 1 byte
-        - Length: 1 byte - length of DATA only
-        - Data: 0-N bytes (optional)
-        - Checksum: 16-bit LE sum of CMD + LEN + DATA bytes
-        
-        Examples:
-            _build_command(0x21, []) → [0xAA, 0x21, 0x00, 0x21, 0x00]
-            _build_command(0x50, [0x01]) → [0xAA, 0x50, 0x01, 0x01, 0x52, 0x00]
+        Build a command frame: [0xAA, CMD, LEN, DATA..., CHK_LO, CHK_HI]
+
+        LEN counts the data bytes only and the checksum is the 16-bit
+        little-endian sum of CMD, LEN and the data bytes.
+
+        :param command: the command code
+        :param data: the data bytes, if the command takes any
+        :return: the encoded frame
         """
-        if data is None:
-            data = []
-        
-        # Build packet structure
-        packet = [self.FRAME_START, command]
-        
-        # Add length field (single byte for data length)
-        data_len = len(data)
-        packet.append(data_len & 0xFF)
-        
-        # Add data payload
-        packet.extend(data)
-        
-        # Checksum: 16-bit LE sum of bytes from CMD through end of DATA
-        checksum = command + data_len
-        for b in data:
-            checksum += b
-        packet.append(checksum & 0xFF)
-        packet.append((checksum >> 8) & 0xFF)
-        
-        return bytes(packet)
+        data = data if data is not None else []
+        frame = bytearray([self.FRAME_START, command, len(data)])
+        frame.extend(data)
+        checksum = sum(frame[1:]) & 0xFFFF
+        frame.extend([checksum & 0xFF, checksum >> 8])
+        return bytes(frame)
 
-    def _use_cached_data(self) -> bool:
-        """Serve stale RAM state and apply escalating log / D-Bus alarms.
-
-        Thresholds:
-            <15 s   — DEBUG, internal_failure = 0
-            15-60 s — INFO,  internal_failure = 0
-            1-5 m   — WARN,  internal_failure = 0
-            5-15 m  — WARN,  internal_failure = 1 (warning)
-            >15 m   — ERROR, internal_failure = 2 (alarm)
-        Fresh data resets internal_failure to 0.
+    def _send_command(self, command: int, data: list = None) -> None:
         """
-        if not self._ram_state or 'timestamp' not in self._ram_state:
-            return False
+        Write a command frame to the BMS.
 
-        age = time.time() - self._ram_state['timestamp']
+        Sends fail routinely while the link is being rebuilt, so a failure is
+        logged and the next poll cycle simply tries again.
 
-        # Restore values from RAM snapshot
-        self._restore_from_ram_state()
-
-        # Escalating log levels and D-Bus alarms
-        if age < 15:
-            logger.debug(f"HumsiENK: No new data this cycle ({age:.0f}s since last)")
-        elif age < 60:
-            logger.info(f"HumsiENK: No new data ({age:.0f}s since last)")
-        elif age < 300:
-            logger.warning(f"HumsiENK: Stale data ({age:.0f}s since last)")
-        elif age < 900:
-            logger.warning(f"HumsiENK: Stale data ({age:.0f}s since last), D-Bus warning")
-            if hasattr(self, 'protection') and self.protection is not None:
-                self.protection.internal_failure = 1
-        else:
-            logger.error(f"HumsiENK: Stale data ({age:.0f}s since last), D-Bus alarm")
-            if hasattr(self, 'protection') and self.protection is not None:
-                self.protection.internal_failure = 2
-
-        return True
-
-
-    def test_connection(self):
-        """Create the BLE handle and return True so the framework registers us.
-
-        The daemon thread in Syncron_Ble retries the BLE connection in the
-        background indefinitely.  We return True even if the initial 30-second
-        window didn't yield a connection, because:
-          1. Exiting (returning False) makes runit restart the whole process,
-             which kills the daemon thread mid-connect and leaves BlueZ dirty.
-             Repeated restarts degrade BlueZ until both adapters are unusable.
-          2. Staying alive lets the daemon thread keep retrying without any
-             BlueZ corruption, and refresh_data() serves cached/default data
-             in the meantime.
+        :param command: the command code
+        :param data: the data bytes, if the command takes any
+        :return: None
         """
         try:
-            self.ble_handle = Syncron_Ble(self.address, read_characteristic=self.BLE_RX_UUID, write_characteristic=self.BLE_TX_UUID)
-            # Initialize frame time so the 9-minute emergency reconnect doesn't fire immediately
-            self._last_frame_time = time.time()
-            self._connection_start_time = time.time()
-
-            if self.ble_handle.connected:
-                # Connection succeeded within the initial window — do handshake
-                self._do_initial_handshake()
-            else:
-                logger.info("HumsiENK: BLE not connected yet — daemon thread retrying in background")
-
-            # Always return True so the framework keeps the process alive.
-            return True
+            self.ble_handle.send_data(self._build_command(command, data))
         except Exception as e:
-            logger.error(f"HumsiENK_Ble: connection error: {e}")
-            return False
+            logger.debug(f"HumsiENK: sending command 0x{command:02X} failed: {repr(e)}")
 
-    def _do_initial_handshake(self):
-        """Send handshake and detect cell count on first connection."""
-        try:
-            self._send_trigger()
-        except Exception:
-            pass
-
-        # Send handshake command (0x00)
-        try:
-            handshake_cmd = self._build_command(self.CMD_HANDSHAKE, [])
-            result = self.ble_handle.send_data(handshake_cmd)
-            if result is False:
-                logger.warning("HumsiENK: Handshake got no response — will retry on next poll")
-                return
-            time.sleep(0.5)
-        except Exception as e:
-            logger.warning(f"HumsiENK: Handshake send failed: {e}")
-            return
-
-        # Send cell voltage command (0x22) to detect cell count
-        try:
-            cell_cmd = self._build_command(self.CMD_CELL_VOLTAGES, [])
-            self.ble_handle.send_data(cell_cmd)
-            logger.debug("HumsiENK: Sent cell voltage request for detection")
-        except Exception as e:
-            logger.debug(f"HumsiENK: Cell voltage command failed: {e}")
-
-        # Collect responses for up to 3 seconds to detect cell count
-        deadline = time.time() + 3.0
-        detected_cells = None
-        while time.time() < deadline:
-            chunk = self._pop_next_notification(timeout=0.3)
-            if chunk and isinstance(chunk, (bytes, bytearray)):
-                self._rx_buffer.extend(chunk)
-
-                # Try to find and parse a 0x22 response
-                start_idx = self._rx_buffer.find(self.FRAME_RESPONSE)
-                if start_idx >= 0 and len(self._rx_buffer) >= start_idx + 5:
-                    cmd = self._rx_buffer[start_idx + 1]
-                    if cmd == self.CMD_CELL_VOLTAGES:
-                        data_len = self._rx_buffer[start_idx + 2]
-                        total_len = 3 + data_len + 2  # header(3) + data + checksum(2)
-
-                        if len(self._rx_buffer) >= start_idx + total_len:
-                            frame = bytes(self._rx_buffer[start_idx:start_idx + total_len])
-                            data = frame[3:3+data_len]
-
-                            cell_count_detected = 0
-                            for i in range(0, min(len(data), 48), 2):
-                                if i + 1 < len(data):
-                                    cell_mv = int.from_bytes(data[i:i+2], byteorder='little', signed=False)
-                                    if 1000 <= cell_mv <= 5000:
-                                        cell_count_detected += 1
-                                    elif cell_count_detected > 0:
-                                        break
-
-                            if cell_count_detected >= 4:
-                                detected_cells = cell_count_detected
-                                logger.info(f"HumsiENK: Detected {detected_cells} cells during connection")
-                                break
-
-            time.sleep(0.1)
-
-        # Update cell count if detected
-        if detected_cells is not None:
-            self.cell_count = detected_cells
-            if len(self.cells) < self.cell_count:
-                for _ in range(self.cell_count - len(self.cells)):
-                    self.cells.append(Cell(False))
-            elif len(self.cells) > self.cell_count:
-                self.cells = self.cells[:self.cell_count]
-
-        # Clear buffer after detection
-        self._rx_buffer.clear()
-
-    def get_settings(self):
-        # Ensure critical fields are initialized (keep conservative defaults)
-        if getattr(self, "cell_count", None) in (None, 0):
-            self.cell_count = 4
-        # init cells if empty to avoid dbus crashes; will be resized on first real frame
-        if len(self.cells) == 0:
-            for _ in range(self.cell_count):
-                self.cells.append(Cell(False))
-        # Initialize placeholder voltages to avoid None in internal calculations
-        for c in range(len(self.cells)):
-            if getattr(self.cells[c], "voltage", None) is None:
-                self.cells[c].voltage = 0.0
-        if getattr(self, "capacity", None) is None:
-            self.capacity = BATTERY_CAPACITY if BATTERY_CAPACITY is not None else 0
-        if getattr(self, "max_battery_charge_current", None) is None:
-            self.max_battery_charge_current = MAX_BATTERY_CHARGE_CURRENT
-        if getattr(self, "max_battery_discharge_current", None) is None:
-            self.max_battery_discharge_current = MAX_BATTERY_DISCHARGE_CURRENT
-        
-        # Request configuration data from BMS (protection limits, capacity, etc.)
-        # This is called once at startup to get BMS settings
-        if self.ble_handle and self.ble_handle.connected:
-            try:
-                logger.debug("HumsiENK: Requesting configuration data (0x58)...")
-                config_cmd = self._build_command(self.CMD_CONFIG, [])
-                self.ble_handle.send_data(config_cmd)
-                
-                # Wait for and process response
-                time.sleep(0.5)
-                
-                # Try to get the config response
-                for _ in range(10):  # Try up to 10 times (3 seconds total)
-                    chunk = self._pop_next_notification(timeout=0.3)
-                    if chunk and isinstance(chunk, (bytes, bytearray)):
-                        self._rx_buffer.extend(chunk)
-                        
-                        # Look for config response (0x58)
-                        start_idx = self._rx_buffer.find(self.FRAME_RESPONSE)
-                        if start_idx >= 0 and len(self._rx_buffer) >= start_idx + 5:
-                            cmd = self._rx_buffer[start_idx + 1]
-                            if cmd == self.CMD_CONFIG:
-                                # Parse length (1 byte)
-                                data_len = self._rx_buffer[start_idx + 2]
-                                total_len = 3 + data_len + 2  # header(3) + data + checksum(2)
-                                
-                                if len(self._rx_buffer) >= start_idx + total_len:
-                                    # Extract and parse frame
-                                    frame = bytes(self._rx_buffer[start_idx:start_idx + total_len])
-                                    self._parse_and_update(frame)
-                                    # Clear buffer after successful parse
-                                    self._rx_buffer.clear()
-                                    logger.info("HumsiENK: Configuration loaded successfully")
-                                    break
-                
-                # Request firmware version (0xF5)
-                logger.debug("HumsiENK: Requesting firmware version (0xF5)...")
-                version_cmd = self._build_command(self.CMD_VERSION, [])
-                self.ble_handle.send_data(version_cmd)
-                
-                # Wait for and process response
-                time.sleep(0.5)
-                
-                # Try to get the version response
-                for _ in range(10):  # Try up to 10 times (3 seconds total)
-                    chunk = self._pop_next_notification(timeout=0.3)
-                    if chunk and isinstance(chunk, (bytes, bytearray)):
-                        self._rx_buffer.extend(chunk)
-                        
-                        # Look for version response (0xF5)
-                        start_idx = self._rx_buffer.find(self.FRAME_RESPONSE)
-                        if start_idx >= 0 and len(self._rx_buffer) >= start_idx + 5:
-                            cmd = self._rx_buffer[start_idx + 1]
-                            if cmd == self.CMD_VERSION:
-                                # Parse length (1 byte)
-                                data_len = self._rx_buffer[start_idx + 2]
-                                total_len = 3 + data_len + 2  # header(3) + data + checksum(2)
-                                
-                                if len(self._rx_buffer) >= start_idx + total_len:
-                                    # Extract and parse frame
-                                    frame = bytes(self._rx_buffer[start_idx:start_idx + total_len])
-                                    self._parse_and_update(frame)
-                                    # Clear buffer after successful parse
-                                    self._rx_buffer.clear()
-                                    logger.info("HumsiENK: Firmware version loaded successfully")
-                                    break
-                
-            except Exception as e:
-                logger.warning(f"HumsiENK: Failed to request configuration: {e}")
-        
-        return True
-
-    def refresh_data(self):
-        logger.debug("HumsiENK: >>> refresh_data START")
-        
-        # Collect binary response frames and parse commands 0x21, 0x22, 0x20
-        data_refreshed = False
-        try:
-            now_tick = time.time()
-            if (now_tick - self._last_heartbeat_log) > 10.0:
-                logger.debug("HumsiENK refresh tick")
-                self._last_heartbeat_log = now_tick
-            
-            # No manual reconnection logic here.  The Syncron_Ble daemon
-            # thread handles reconnection automatically: its async_main loop
-            # re-enters connect_to_bms whenever the connection drops, and the
-            # 3-minute notification watchdog catches zombie connections.
-            # Spawning a new Syncron_Ble from refresh_data caused multiple
-            # daemon threads fighting BlueZ, corrupting the adapter state.
-            
-            
-            if self.ble_handle:
-                # Drain ALL available notification chunks from the queue
-                # (the app accumulates all chunks then parses; we should too)
-                chunks_read = 0
-                while True:
-                    chunk = self._pop_next_notification(timeout=0.05 if chunks_read > 0 else 0.3)
-                    if not chunk or not isinstance(chunk, (bytes, bytearray)):
-                        break
-                    chunks_read += 1
-                    logger.debug(f"HumsiENK got chunk: {len(chunk)} bytes (#{chunks_read})")
-                    
-                    # Buffer overflow protection: if buffer is already too large and has no valid frame start,
-                    # clear it before adding new data
-                    if len(self._rx_buffer) > 512:
-                        # Since FRAME_RESPONSE is 0xAA which is common, check for a valid CMD byte too
-                        has_valid_frame = False
-                        search_pos = 0
-                        while True:
-                            idx = self._rx_buffer.find(self.FRAME_RESPONSE, search_pos)
-                            if idx == -1 or idx + 3 > len(self._rx_buffer):
-                                break
-                            # Check if byte after 0xAA looks like a valid command
-                            cmd_byte = self._rx_buffer[idx + 1]
-                            if cmd_byte in (0x00, 0x20, 0x21, 0x22, 0x58, 0xF5):
-                                has_valid_frame = True
-                                break
-                            search_pos = idx + 1
-                        if not has_valid_frame:
-                            logger.debug(f"HumsiENK: Clearing oversized buffer ({len(self._rx_buffer)} bytes) with no valid frame")
-                            self._rx_buffer.clear()
-                    
-                    self._rx_buffer.extend(chunk)
-                
-                # Process as many complete binary frames as present
-                # Frame format: [0xAA, CMD, LEN, DATA..., CHK_LO, CHK_HI]
-                while True:
-                    # Need at least 5 bytes: [0xAA, CMD, LEN] + 2-byte checksum
-                    if len(self._rx_buffer) < 5:
-                        break
-                    
-                    # Look for frame start byte 0xAA
-                    start_idx = self._rx_buffer.find(self.FRAME_RESPONSE)
-                    if start_idx == -1:
-                        # No frame start found, clear old junk if buffer too large
-                        if len(self._rx_buffer) > 512:
-                            self._rx_buffer.clear()
-                        break
-                    
-                    # Discard bytes before frame start
-                    if start_idx > 0:
-                        del self._rx_buffer[:start_idx]
-                    
-                    # Now buffer starts with 0xAA
-                    # Need at least 5 bytes: [0xAA, CMD, LEN, CHK_LO, CHK_HI]
-                    if len(self._rx_buffer) < 5:
-                        break
-                    
-                    # Parse length field (1 byte at position 2)
-                    data_len = self._rx_buffer[2]
-                    
-                    # Sanity check: reasonable data length (0-255 bytes)
-                    if data_len > 200:
-                        # Invalid length, discard this start byte and resync
-                        logger.debug(f"HumsiENK: Invalid data_len={data_len}, resyncing")
-                        del self._rx_buffer[0:1]
-                        continue
-                    
-                    # Calculate total frame length: header(3) + data + checksum(2)
-                    total_len = 3 + data_len + 2
-                    
-                    # Wait for complete frame
-                    if len(self._rx_buffer) < total_len:
-                        break
-                    
-                    # Extract complete frame
-                    frame = bytes(self._rx_buffer[:total_len])
-                    
-                    # Validate checksum: 16-bit LE sum of bytes from CMD to end of DATA
-                    # (excludes start byte 0xAA and the checksum itself)
-                    payload = frame[1:-2]  # CMD through end of data
-                    calculated_checksum = sum(payload) & 0xFFFF
-                    received_checksum = frame[-2] | (frame[-1] << 8)  # Little-endian
-                    
-                    if calculated_checksum != received_checksum:
-                        logger.warning(f"HumsiENK: Checksum mismatch! Calculated: {calculated_checksum:04X}, Received: {received_checksum:04X}")
-                        # Discard this start byte and try to resync
-                        del self._rx_buffer[0:1]
-                        continue
-                    
-                    # Valid frame - consume it and parse
-                    del self._rx_buffer[:total_len]
-                    cmd_name = {0x00: "handshake", 0x20: "status", 0x21: "battery_info",
-                                0x22: "cell_voltages", 0x58: "config", 0xF5: "version"}.get(frame[1], f"0x{frame[1]:02X}")
-                    # Log at INFO on first frame after stale period; DEBUG otherwise
-                    if (time.time() - self._last_frame_time) > 5.0:
-                        logger.info(f"HumsiENK: Data resumed — RX {cmd_name} ({data_len}B)")
-                    else:
-                        logger.debug(f"HumsiENK: RX {cmd_name} ({data_len}B)")
-                    self._parse_and_update(frame)
-                    self._last_frame_time = time.time()
-                    data_refreshed = True
-                
-                # ── Polling: match the app's pattern ──────────────────────
-                # The official app sends ALL THREE data commands every 3-3.5s
-                # with 500 ms spacing:  0x21 (+500 ms), 0x20 (+1000 ms), 0x22 (+1500 ms).
-                # Matching this cadence is critical — the BMS expects staggered
-                # commands, not rapid-fire bursts.
-                now = time.time()
-                
-                # Guard: only send BLE commands if the connection is up.
-                # During daemon-thread reconnection, send_data would fail with
-                # "Service Discovery has not been performed yet" — skip silently.
-                ble_connected = (self.ble_handle and
-                                 hasattr(self.ble_handle, 'connected') and
-                                 self.ble_handle.connected)
-                
-                # If no data for >10s, re-send handshake (0x00) to re-initialize
-                # BMS notification stream after a daemon-thread auto-reconnection.
-                stale_seconds = now - self._last_frame_time
-                if ble_connected and stale_seconds > 10.0 and not getattr(self, '_handshake_resent', False):
-                    try:
-                        logger.info(f"HumsiENK: Re-sending handshake (0x00) after {stale_seconds:.0f}s stale")
-                        handshake_cmd = self._build_command(self.CMD_HANDSHAKE, [])
-                        self.ble_handle.send_data(handshake_cmd)
-                        self._handshake_resent = True
-                    except Exception as e:
-                        logger.warning(f"HumsiENK: Handshake resend failed: {e}")
-                elif stale_seconds <= 5.0:
-                    # Reset flag once fresh data is flowing
-                    self._handshake_resent = False
-                
-                # Full data poll every 3 seconds (matches app's setInterval 3000-3500ms).
-                # The app staggers commands with setTimeout (non-blocking), but we
-                # can't block the GLib main loop with time.sleep().  Instead, send
-                # all three commands back-to-back — the BMS handles this fine.
-                # The ~3s silence between bursts mirrors the app's overall cadence.
-                if ble_connected and (now - self._last_trigger_time) >= 3.0:
-                    self._last_trigger_time = now
-                    # 0x21 — battery info (voltage, current, SOC, temps)
-                    try:
-                        logger.debug("HumsiENK: TX 0x21")
-                        cmd = self._build_command(self.CMD_BATTERY_INFO, [])
-                        self.ble_handle.send_data(cmd)
-                    except Exception as e:
-                        logger.warning(f"HumsiENK: Failed to send battery info command: {e}")
-                    # 0x20 — operating status (FETs, alarms, balance, runtime)
-                    try:
-                        logger.debug("HumsiENK: TX 0x20")
-                        cmd = self._build_command(self.CMD_STATUS, [])
-                        self.ble_handle.send_data(cmd)
-                    except Exception as e:
-                        logger.warning(f"HumsiENK: Failed to send status command: {e}")
-                    # 0x22 — cell voltages
-                    try:
-                        logger.debug("HumsiENK: TX 0x22")
-                        cmd = self._build_command(self.CMD_CELL_VOLTAGES, [])
-                        self.ble_handle.send_data(cmd)
-                    except Exception as e:
-                        logger.warning(f"HumsiENK: Failed to send cell voltages command: {e}")
-            
-            # On fresh data: update RAM state and clear any stale-data alarm
-            if data_refreshed:
-                self._update_ram_state()
-                if hasattr(self, 'protection') and self.protection is not None:
-                    self.protection.internal_failure = 0
-            else:
-                # No fresh data — serve stale RAM values with escalating warnings
-                self._use_cached_data()
-            
-            # Provide placeholder values to avoid empty readings
-            if getattr(self, "voltage", None) is None:
-                self.voltage = 0.0
-            if getattr(self, "current", None) is None:
-                self.current = 0.0
-            if getattr(self, "soc", None) is None:
-                self.soc = 50
-            # Ensure cells exist and have numeric voltages to prevent internal calc errors
-            if len(self.cells) == 0:
-                for _ in range(self.cell_count):
-                    self.cells.append(Cell(False))
-            for c in range(len(self.cells)):
-                if getattr(self.cells[c], "voltage", None) is None:
-                    self.cells[c].voltage = 0.0
-            if getattr(self, "charge_fet", None) is None:
-                self.charge_fet = True
-            if getattr(self, "discharge_fet", None) is None:
-                self.discharge_fet = True
-        except Exception as ex:
-            # Keep driver alive on parsing issues
-            logger.warning(f"HumsiENK: refresh_data exception: {repr(ex)}")
-        logger.debug(f"HumsiENK: <<< refresh_data returning True, refreshed={data_refreshed}")
-        return True
-
-    def _parse_and_update(self, frame: bytes):
+    def _request(self, command: int, timeout: float = REQUEST_TIMEOUT_SECONDS) -> bool:
         """
-        Parse binary response frame and update battery state.
-        
-        Frame format: [0xAA, CMD, LEN, DATA..., CHK_LO, CHK_HI]
-        - Header: 3 bytes (start byte, command, data length)
-        - Data: LEN bytes
-        - Checksum: 2 bytes LE (sum of bytes from CMD to end of data)
-        """
-        try:
-            if len(frame) < 5:
-                return
-            
-            cmd = frame[1]
-            data_len = frame[2]
-            data = frame[3:3+data_len]
-            
-            logger.debug(f"HumsiENK: Parsing response CMD={cmd:02X}, data_len={data_len}")
-            
-            # Route to appropriate parser based on command
-            if cmd == self.CMD_BATTERY_INFO:
-                self._parse_battery_info(data)
-            elif cmd == self.CMD_CELL_VOLTAGES:
-                self._parse_cell_voltages(data)
-            elif cmd == self.CMD_STATUS:
-                self._parse_status(data)
-            elif cmd == self.CMD_CONFIG:
-                self._parse_config(data)
-            elif cmd == self.CMD_VERSION:
-                self._parse_version(data)
-            else:
-                logger.debug(f"HumsiENK: Unknown command response {cmd:02X}")
-                
-        except Exception as e:
-            logger.warning(f"HumsiENK: Parse error: {e}")
-    
-    def _parse_battery_info(self, data: bytes):
-        """
-        Parse command 0x21 response (Battery Info) - 26 bytes.
-        
-        Field layout confirmed from vendor protocol references and live device data:
-            vol (4 bytes): Battery voltage in mV (millivolts)
-            ele (4 bytes): Current in mA (milliamps), signed 32-bit
-            SOC (1 byte): State of Charge %
-            SOH (1 byte): State of Health %
-            capacity (4 bytes): Remaining capacity in mAh
-            allCapacity (4 bytes): Total capacity in mAh
-            circulate (2 bytes): Charge cycle count
-            t1 (1 byte): Cell temperature 1 in °C (direct)
-            t2 (1 byte): Cell temperature 2 in °C (direct)
-            t3 (1 byte): Cell temperature 3 in °C (direct)
-            t4 (1 byte): Cell temperature 4 in °C (direct)
-            MOS (1 byte): MOSFET temperature in °C (direct)
-            environment (1 byte): Environment temperature in °C (direct)
-        
-        Note: Charge/discharge FET status is NOT in this response.
-        FET status comes from the 0x20 status command (operation_status bits 7/23).
-        """
-        try:
-            if len(data) < 26:
-                logger.warning(f"HumsiENK: Battery info data too short: {len(data)} bytes")
-                return
-            
-            idx = 0
-            
-            # Voltage (4 bytes, millivolts → divide by 1000 for V)
-            voltage_raw = int.from_bytes(data[idx:idx+4], byteorder='little', signed=False)
-            self.voltage = voltage_raw / 1000.0
-            idx += 4
-            
-            # Current (4 bytes, milliamps signed → divide by 1000 for A)
-            # Vendor formula: e.ele > 2147483647 && (e.ele = -(4294967296 - e.ele))
-            current_raw = int.from_bytes(data[idx:idx+4], byteorder='little', signed=True)
-            self.current = current_raw / 1000.0
-            idx += 4
-            
-            # SOC (1 byte, %)
-            self.soc = data[idx]
-            idx += 1
-            
-            # SOH (1 byte, %)
-            self.soh = data[idx] if 0 <= data[idx] <= 100 else None
-            idx += 1
-            
-            # Remaining capacity (4 bytes, mAh → divide by 1000 for Ah)
-            # Vendor formula: r.info.capacity1 = (r.info.capacity / 1e3).toFixed(2)
-            capacity_raw = int.from_bytes(data[idx:idx+4], byteorder='little', signed=False)
-            self.capacity_remain = capacity_raw / 1000.0
-            idx += 4
-            
-            # Total capacity (4 bytes, mAh → divide by 1000 for Ah)
-            # Vendor formula: r.info.allCapacity1 = (r.info.allCapacity / 1e3).toFixed(2)
-            total_capacity_raw = int.from_bytes(data[idx:idx+4], byteorder='little', signed=False)
-            if total_capacity_raw > 0:
-                self.capacity = total_capacity_raw / 1000.0
-            idx += 4
-            
-            # Cycles (2 bytes)
-            self.cycles = int.from_bytes(data[idx:idx+2], byteorder='little', signed=False)
-            idx += 2
-            
-            # Temperatures (6 × 1 byte, direct °C, signed byte)
-            # Vendor field names: t1, t2, t3, t4, MOS, environment (each 1 byte)
-            # Vendor display: raw > 127 ? raw - 256 : raw (signed byte for sub-zero temps)
-            def _signed_byte(b):
-                return b if b < 128 else b - 256
-            
-            if idx < len(data):
-                self.temperature_1 = float(_signed_byte(data[idx]))
-                idx += 1
-            if idx < len(data):
-                self.temperature_2 = float(_signed_byte(data[idx]))
-                idx += 1
-            if idx < len(data):
-                self.temperature_3 = float(_signed_byte(data[idx]))
-                idx += 1
-            if idx < len(data):
-                self.temperature_4 = float(_signed_byte(data[idx]))
-                idx += 1
-            if idx < len(data):
-                self.temperature_mos = float(_signed_byte(data[idx]))
-                idx += 1
-            if idx < len(data):
-                # Environment temperature — not mapped to D-Bus by the base
-                # Battery class, but stored for logging/diagnostics.
-                self.temperature_env = float(_signed_byte(data[idx]))
-                idx += 1
-            
-            logger.debug(f"HumsiENK: Battery info: {self.voltage:.2f}V, {self.current:.2f}A, {self.soc}%, "
-                        f"{self.capacity_remain:.1f}/{self.capacity:.1f}Ah, {self.cycles} cycles")
-            
-        except Exception as e:
-            logger.warning(f"HumsiENK: Error parsing battery info: {e}")
-    
-    def _parse_cell_voltages(self, data: bytes):
-        """
-        Parse command 0x22 response (Cell Voltages) - up to 48 bytes.
-        
-        Each cell voltage is 2 bytes (little-endian):
-        - 24 cell slots maximum
-        - Value in millivolts (e.g., 3300 = 3.300V)
-        - Non-zero values indicate active cells
-        """
-        try:
-            if len(data) < 2:
-                return
-            
-            # Determine number of cells from non-zero values
-            cell_voltages_mv = []
-            for i in range(0, min(len(data), 48), 2):
-                if i + 1 < len(data):
-                    cell_mv = int.from_bytes(data[i:i+2], byteorder='little', signed=False)
-                    cell_voltages_mv.append(cell_mv)
-            
-            # Count non-zero cells (assuming they're contiguous from start)
-            detected_cell_count = 0
-            for mv in cell_voltages_mv:
-                if mv > 0 and 1000 <= mv <= 5000:  # Reasonable LiFePO4/Li-ion range
-                    detected_cell_count += 1
-                elif detected_cell_count > 0:
-                    # Stop at first zero after non-zero cells
-                    break
-            
-            # Update cell count if different (auto-detection)
-            if detected_cell_count > 0 and detected_cell_count != self.cell_count:
-                logger.info(f"HumsiENK: Detected {detected_cell_count} cells (was {self.cell_count})")
-                self.cell_count = detected_cell_count
-            
-            # Ensure cells list is properly sized
-            if len(self.cells) < self.cell_count:
-                for _ in range(self.cell_count - len(self.cells)):
-                    self.cells.append(Cell(False))
-            elif len(self.cells) > self.cell_count:
-                self.cells = self.cells[:self.cell_count]
-            
-            # Update cell voltages
-            for idx in range(min(self.cell_count, len(cell_voltages_mv))):
-                mv = cell_voltages_mv[idx]
-                if 1000 <= mv <= 5000:  # Sanity check
-                    self.cells[idx].voltage = mv / 1000.0
-            
-            # NOTE: Do NOT overwrite self.voltage here — the BMS-reported pack
-            # voltage from 0x21 is more accurate than the sum of individual
-            # cell voltages (which accumulate rounding errors).
-            
-            logger.debug(f"HumsiENK: Cell voltages: {[c.voltage for c in self.cells[:min(4, self.cell_count)]]}")
-            
-        except Exception as e:
-            logger.warning(f"HumsiENK: Error parsing cell voltages: {e}")
-    
-    def _parse_status(self, data: bytes):
-        """
-        Parse command 0x20 response (Operating Status) - 14 bytes.
-        
-        Data map:
-            Bytes 0-3: Runtime (days:2, hours:1, minutes:1)
-            Bytes 4-7: Operation status flags (32-bit) - See alarm bit mapping below
-            Bytes 8-10: Cell balance status (24-bit bitmap)
-            Bytes 11-13: Cell disconnect status (24-bit bitmap)
-        
-        Operation Status Alarm/Protection Bits (from vendor protocol analysis):
-        
-        CHARGE SECTION (Bits 0-15):
-          Bit 0:  Charge overcurrent protection
-          Bit 1:  Charge over-temperature protection
-          Bit 2:  Charge under-temperature protection
-          Bit 4:  Pack overvoltage protection
-          Bit 7:  Charge FET status (1=on, 0=off)
-          Bit 8:  Charge overcurrent warning
-          Bit 9:  Charge over-temperature warning
-          Bit 10: Charge under-temperature warning
-          Bit 12: Pack overvoltage warning
-          Bit 15: Balance active (1=yes, 0=no)
-        
-        DISCHARGE SECTION (Bits 16-31):
-          Bit 16: Discharge overcurrent protection
-          Bit 17: Discharge over-temperature protection
-          Bit 18: Discharge under-temperature protection
-          Bit 20: Short circuit protection
-          Bit 21: Pack undervoltage protection
-          Bit 22: (Unknown alarm)
-          Bit 23: Discharge FET status (1=on, 0=off)
-          Bit 24: Discharge overcurrent warning
-          Bit 25: Discharge over-temperature warning
-          Bit 26: Discharge under-temperature warning
-          Bit 28: Pack undervoltage warning
-          Bit 29: MOS over-temperature warning
-          Bit 30: MOS over-temperature protection
-        """
-        try:
-            if len(data) < 14:
-                logger.debug(f"HumsiENK: Status data too short: {len(data)} bytes")
-                return
-            
-            # Runtime (bytes 0-3)
-            runtime_days = int.from_bytes(data[0:2], byteorder='little', signed=False)
-            runtime_hours = data[2]
-            runtime_minutes = data[3]
-            runtime_seconds = ((runtime_days * 24 + runtime_hours) * 60 + runtime_minutes) * 60
-            self.runtime_seconds = runtime_seconds
-            
-            # Operation status (bytes 4-7) - 32-bit field
-            operation_status = int.from_bytes(data[4:8], byteorder='little', signed=False)
-            
-            # FET Status (bits 7, 23)
-            self.charge_fet = bool(operation_status & (1 << 7))
-            self.discharge_fet = bool(operation_status & (1 << 23))
-            self.balance_active = bool(operation_status & (1 << 15))
-            
-            # Parse alarm/protection bits
-            # Victron uses: 0=OK, 1=Warning, 2=Alarm/Protection
-            
-            # High Voltage (Overvoltage)
-            if operation_status & (1 << 4):  # Bit 4: Pack OVP protection
-                self.protection.high_voltage = 2
-            elif operation_status & (1 << 12):  # Bit 12: Pack OVP warning
-                self.protection.high_voltage = 1
-            else:
-                self.protection.high_voltage = 0
-            
-            # Low Voltage (Undervoltage)
-            if operation_status & (1 << 21):  # Bit 21: Pack UVP protection
-                self.protection.low_voltage = 2
-            elif operation_status & (1 << 28):  # Bit 28: Pack UVP warning
-                self.protection.low_voltage = 1
-            else:
-                self.protection.low_voltage = 0
-            
-            # High Charge Current
-            if operation_status & (1 << 0):  # Bit 0: Charge OCP protection
-                self.protection.high_charge_current = 2
-            elif operation_status & (1 << 8):  # Bit 8: Charge OCP warning
-                self.protection.high_charge_current = 1
-            else:
-                self.protection.high_charge_current = 0
-            
-            # High Discharge Current
-            if operation_status & (1 << 16):  # Bit 16: Discharge OCP protection
-                self.protection.high_discharge_current = 2
-            elif operation_status & (1 << 24):  # Bit 24: Discharge OCP warning
-                self.protection.high_discharge_current = 1
-            else:
-                self.protection.high_discharge_current = 0
-            
-            # High Charge Temperature
-            if operation_status & (1 << 1):  # Bit 1: Charge high temp protection
-                self.protection.high_charge_temp = 2
-            elif operation_status & (1 << 9):  # Bit 9: Charge high temp warning
-                self.protection.high_charge_temp = 1
-            else:
-                self.protection.high_charge_temp = 0
-            
-            # Low Charge Temperature
-            if operation_status & (1 << 2):  # Bit 2: Charge low temp protection
-                self.protection.low_charge_temp = 2
-            elif operation_status & (1 << 10):  # Bit 10: Charge low temp warning
-                self.protection.low_charge_temp = 1
-            else:
-                self.protection.low_charge_temp = 0
-            
-            # High Discharge Temperature
-            if operation_status & (1 << 17):  # Bit 17: Discharge high temp protection
-                self.protection.high_discharge_temp = 2
-            elif operation_status & (1 << 25):  # Bit 25: Discharge high temp warning
-                self.protection.high_discharge_temp = 1
-            else:
-                self.protection.high_discharge_temp = 0
-            
-            # Low Discharge Temperature
-            if operation_status & (1 << 18):  # Bit 18: Discharge low temp protection
-                self.protection.low_discharge_temp = 2
-            elif operation_status & (1 << 26):  # Bit 26: Discharge low temp warning
-                self.protection.low_discharge_temp = 1
-            else:
-                self.protection.low_discharge_temp = 0
-            
-            # Short Circuit (no warning level, only protection)
-            if operation_status & (1 << 20):  # Bit 20: Short circuit protection
-                self.protection.short_circuit = 2
-            else:
-                self.protection.short_circuit = 0
-            
-            # MOS Over-Temperature (additional protection)
-            if operation_status & (1 << 30):  # Bit 30: MOS over-temp protection
-                self.protection.internal_failure = 2  # Use internal_failure for MOS protection
-            elif operation_status & (1 << 29):  # Bit 29: MOS over-temp warning
-                self.protection.internal_failure = 1
-            else:
-                self.protection.internal_failure = 0
-            
-            # Log active alarms
-            active_alarms = []
-            if self.protection.high_voltage == 2:
-                active_alarms.append("OVP")
-            if self.protection.low_voltage == 2:
-                active_alarms.append("UVP")
-            if self.protection.high_charge_current == 2:
-                active_alarms.append("Charge-OCP")
-            if self.protection.high_discharge_current == 2:
-                active_alarms.append("Discharge-OCP")
-            if self.protection.high_charge_temp == 2:
-                active_alarms.append("Charge-OTP")
-            if self.protection.low_charge_temp == 2:
-                active_alarms.append("Charge-UTP")
-            if self.protection.high_discharge_temp == 2:
-                active_alarms.append("Discharge-OTP")
-            if self.protection.low_discharge_temp == 2:
-                active_alarms.append("Discharge-UTP")
-            if self.protection.short_circuit == 2:
-                active_alarms.append("Short-Circuit")
-            if self.protection.internal_failure == 2:
-                active_alarms.append("MOS-OTP")
-            
-            if active_alarms:
-                logger.warning(f"HumsiENK: Active protections: {', '.join(active_alarms)}")
-            
-            # Cell balance status (bytes 8-10) - 24-bit bitmap
-            if len(data) >= 11:
-                cell_balance = int.from_bytes(data[8:11], 'little', signed=False)
-                
-                # Update each cell's balance status
-                for i in range(min(self.cell_count, 24)):
-                    if i < len(self.cells):
-                        self.cells[i].balance = bool((cell_balance >> i) & 1)
-            
-            # Cell disconnect status (bytes 11-13) - 24-bit bitmap
-            # This indicates if any cells are physically disconnected (faulty connections, broken wires)
-            # NOTE: The official vendor app parses this field but never displays it!
-            # We implement it anyway for critical safety monitoring.
-            if len(data) >= 14:
-                cell_disconnect = int.from_bytes(data[11:14], 'little', signed=False)
-                
-                # Check if any cells are disconnected
-                if cell_disconnect != 0:
-                    disconnected_cells = []
-                    for i in range(min(self.cell_count, 24)):
-                        if (cell_disconnect >> i) & 1:
-                            disconnected_cells.append(i + 1)  # 1-indexed for user display
-                    
-                    if disconnected_cells:
-                        logger.error(f"HumsiENK: CRITICAL - Cells physically disconnected: {disconnected_cells}")
-                        # Set critical alarm - this is a serious hardware issue
-                        # Use cell_imbalance as it's the closest match for cell-level problems
-                        self.protection.cell_imbalance = 2
-                        # Also log as internal failure since this shouldn't happen in normal operation
-                        if self.protection.internal_failure < 2:  # Don't downgrade existing MOS temp alarm
-                            self.protection.internal_failure = max(self.protection.internal_failure, 1)
-            
-            logger.debug(f"HumsiENK: Status: CHG_FET={self.charge_fet}, DSG_FET={self.discharge_fet}, BAL={self.balance_active}, runtime={runtime_seconds}s")
-            
-        except Exception as e:
-            logger.warning(f"HumsiENK: Error parsing status: {e}")
-    
-    def _parse_config(self, data: bytes):
-        """
-        Parse command 0x58 response (Configuration) - 44 bytes.
-        
-        Configuration parameters (all 2-byte little-endian values):
-            battery_count (cells in series)
-            battery_capacity (rated capacity in 0.01Ah)
-            overvoltage_protection (OVP threshold in mV)
-            overvoltage_recovery (OVP recovery in mV)
-            overvoltage_delay (OVP delay in seconds)
-            undervoltage_protection (UVP threshold in mV)
-            undervoltage_recovery (UVP recovery in mV)
-            undervoltage_delay (UVP delay in seconds)
-            charge_overcurrent_protection (charge OCP in 0.1A)
-            charge_overcurrent_delay (charge OCP delay in seconds)
-            discharge_overcurrent1_protection (discharge OCP level 1 in 0.1A)
-            discharge_overcurrent1_delay (discharge OCP1 delay in seconds)
-            discharge_overcurrent2_protection (discharge OCP level 2 in 0.1A)
-            discharge_overcurrent2_delay (discharge OCP2 delay in seconds)
-            charge_high_temp_protection (charge high temp in °C)
-            charge_high_temp_recovery (charge high temp recovery)
-            charge_low_temp_protection (charge low temp in °C, signed)
-            charge_low_temp_recovery (charge low temp recovery)
-            discharge_high_temp_protection (discharge high temp in °C)
-            discharge_high_temp_recovery (discharge high temp recovery)
-            discharge_low_temp_protection (discharge low temp in °C, signed)
-            discharge_low_temp_recovery (discharge low temp recovery)
-        """
-        try:
-            if len(data) < 44:
-                logger.warning(f"HumsiENK: Config data too short: {len(data)} bytes")
-                return
-            
-            idx = 0
-            
-            # Battery configuration
-            battery_count = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            battery_capacity_raw = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            battery_capacity = battery_capacity_raw / 100.0  # Convert from 0.01Ah to Ah
-            idx += 2
-            
-            # Voltage protection limits (mV)
-            cell_ovp_mv = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            cell_ovp = cell_ovp_mv / 1000.0  # Convert to volts
-            idx += 2
-            
-            cell_ovp_recovery_mv = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            ovp_delay = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            cell_uvp_mv = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            cell_uvp = cell_uvp_mv / 1000.0  # Convert to volts
-            idx += 2
-            
-            cell_uvp_recovery_mv = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            uvp_delay = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            # Current protection limits (0.1A units)
-            charge_ocp_raw = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            charge_ocp = charge_ocp_raw / 10.0  # Convert to amps
-            idx += 2
-            
-            charge_ocp_delay = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            discharge_ocp1_raw = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            discharge_ocp1 = discharge_ocp1_raw / 10.0  # Convert to amps
-            idx += 2
-            
-            discharge_ocp1_delay = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            discharge_ocp2_raw = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            discharge_ocp2 = discharge_ocp2_raw / 10.0  # Convert to amps
-            idx += 2
-            
-            discharge_ocp2_delay = int.from_bytes(data[idx:idx+2], 'little', signed=False)
-            idx += 2
-            
-            # Temperature protection limits (raw values in deciKelvin)
-            # Vendor formula: (raw - 2731) / 10 → °C
-            # (confirmed at app-service-pretty.js line 7870)
-            def _dk_to_c(raw):
-                return (raw - 2731) / 10.0
-            
-            charge_high_temp = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            charge_high_temp_recovery = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            charge_low_temp = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            charge_low_temp_recovery = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            discharge_high_temp = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            discharge_high_temp_recovery = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            discharge_low_temp = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            discharge_low_temp_recovery = _dk_to_c(int.from_bytes(data[idx:idx+2], 'little', signed=False))
-            idx += 2
-            
-            # Set battery parameters for Victron to use
-            if battery_count > 0 and battery_count <= 24:
-                # Update cell count if different (but don't override auto-detection if already set correctly)
-                if self.cell_count != battery_count:
-                    logger.info(f"HumsiENK: Config reports {battery_count} cells (current: {self.cell_count})")
-            
-            if battery_capacity > 0:
-                if self.capacity != battery_capacity:
-                    logger.info(f"HumsiENK: Config capacity: {battery_capacity}Ah (current: {self.capacity}Ah)")
-                    # Only update if not already set from config.ini
-                    if self.capacity == 0 or BATTERY_CAPACITY is None:
-                        self.capacity = battery_capacity
-            
-            # Set voltage limits for Victron
-            if cell_ovp > 0 and battery_count > 0:
-                self.max_battery_voltage = cell_ovp * battery_count
-                logger.debug(f"HumsiENK: Max pack voltage: {self.max_battery_voltage}V ({cell_ovp}V/cell)")
-            
-            if cell_uvp > 0 and battery_count > 0:
-                self.min_battery_voltage = cell_uvp * battery_count
-                logger.debug(f"HumsiENK: Min pack voltage: {self.min_battery_voltage}V ({cell_uvp}V/cell)")
-            
-            # Set current limits for Victron
-            if charge_ocp > 0:
-                # Only override if not set in config.ini
-                if MAX_BATTERY_CHARGE_CURRENT is None or self.max_battery_charge_current == MAX_BATTERY_CHARGE_CURRENT:
-                    self.max_battery_charge_current = charge_ocp
-                    logger.debug(f"HumsiENK: Max charge current: {charge_ocp}A")
-            
-            if discharge_ocp1 > 0:
-                # Use discharge_ocp1 as the primary discharge limit
-                # Only override if not set in config.ini
-                if MAX_BATTERY_DISCHARGE_CURRENT is None or self.max_battery_discharge_current == MAX_BATTERY_DISCHARGE_CURRENT:
-                    self.max_battery_discharge_current = discharge_ocp1
-                    logger.debug(f"HumsiENK: Max discharge current: {discharge_ocp1}A")
-            
-            logger.info(f"HumsiENK: Configuration loaded - {battery_count}S {battery_capacity}Ah, "
-                       f"OVP={cell_ovp}V UVP={cell_uvp}V, "
-                       f"Charge={charge_ocp}A Discharge={discharge_ocp1}A, "
-                       f"ChgTemp={charge_low_temp}~{charge_high_temp}°C "
-                       f"DsgTemp={discharge_low_temp}~{discharge_high_temp}°C")
-            
-        except Exception as e:
-            logger.warning(f"HumsiENK: Error parsing config: {e}")
-    
-    def _parse_version(self, data: bytes):
-        """
-        Parse command 0xF5 response (Firmware Version).
-        
-        Returns ASCII string representation of firmware version.
-        """
-        try:
-            if len(data) == 0:
-                logger.warning("HumsiENK: Version data is empty")
-                return
-            
-            # Convert bytes to ASCII string
-            version_str = ""
-            for byte in data:
-                # Only include printable ASCII characters (32-126)
-                if 32 <= byte <= 126:
-                    version_str += chr(byte)
-            
-            if version_str:
-                self.hardware_version = f"HumsiENK v{version_str}"
-                logger.info(f"HumsiENK: Firmware version: {version_str}")
-            else:
-                logger.warning(f"HumsiENK: Unable to decode version from data: {data.hex()}")
-                
-        except Exception as e:
-            logger.warning(f"HumsiENK: Error parsing version: {e}")
+        Send a command and read frames until its response has been parsed.
 
-    def _send_trigger(self):
-        """Send status command (0x20) to keep data flowing and maintain connection."""
-        if self.ble_handle:
-            cmd = self._build_command(self.CMD_STATUS, [])
-            self.ble_handle.send_data(cmd)
+        Waits at most `timeout` seconds and never past `self._deadline` when the
+        caller has set one, so a run of requests made while the link is up but
+        the BMS is silent costs the caller's budget rather than the sum of the
+        individual timeouts. Once the budget is gone the command is not even
+        sent: nothing is answering it.
 
-    def _pop_next_notification(self, timeout: float = 0.3):
-        # Pop a single notification chunk from the BLE notify queue, waiting up to timeout
-        if not self.ble_handle:
-            return None
+        :param command: the command code
+        :param timeout: how long to wait for the response
+        :return: True if the response was parsed, False on timeout
+        """
+        if self._deadline is not None:
+            timeout = min(timeout, self._deadline - time.time())
+            if timeout <= 0:
+                logger.warning(f"HumsiENK: out of time before command 0x{command:02X} could be sent")
+                return False
+
+        self._send_command(command)
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try:
-                if getattr(self.ble_handle, "_notification_queue", None) and len(self.ble_handle._notification_queue) > 0:
-                    return self.ble_handle._notification_queue.popleft()
-            except Exception:
-                return None
-            time.sleep(0.02)
-        # Final attempt after timeout
-        try:
-            if getattr(self.ble_handle, "_notification_queue", None) and len(self.ble_handle._notification_queue) > 0:
-                return self.ble_handle._notification_queue.popleft()
-        except Exception:
-            pass
-        return None
+            if command in self._read_frames():
+                return True
+        logger.warning(f"HumsiENK: no response to command 0x{command:02X} within {timeout:.1f} s")
+        return False
 
+    def _read_frames(self, timeout: float = 0.3) -> list:
+        """
+        Drain the queued notifications and parse every complete frame in them.
 
+        Response frames use the same layout as commands,
+        [0xAA, CMD, LEN, DATA..., CHK_LO, CHK_HI], but arrive split across
+        notifications, so they are reassembled in a receive buffer. A frame
+        with a bad checksum or an implausible length is resynchronised past
+        by dropping its start byte.
 
+        :param timeout: how long to wait for the first notification
+        :return: the command codes of the frames that were parsed
+        """
+        while True:
+            chunk = self.ble_handle.get_notification(timeout)
+            if chunk is None:
+                break
+            self._rx_buffer.extend(chunk)
+            timeout = 0.0  # only wait for the first chunk, then drain
+
+        commands = []
+        while len(self._rx_buffer) >= 5:
+            start = self._rx_buffer.find(self.FRAME_START)
+            if start == -1:
+                self._rx_buffer.clear()
+                break
+            del self._rx_buffer[:start]
+
+            if len(self._rx_buffer) < 5:
+                break
+
+            data_length = self._rx_buffer[2]
+            if data_length > self.MAX_FRAME_DATA_LENGTH:
+                logger.debug(f"HumsiENK: implausible frame length {data_length}, resyncing")
+                del self._rx_buffer[:1]
+                continue
+
+            total_length = 3 + data_length + 2
+            if len(self._rx_buffer) < total_length:
+                break
+
+            frame = bytes(self._rx_buffer[:total_length])
+            if sum(frame[1:-2]) & 0xFFFF != frame[-2] | (frame[-1] << 8):
+                logger.debug("HumsiENK: checksum mismatch, resyncing")
+                del self._rx_buffer[:1]
+                continue
+
+            del self._rx_buffer[:total_length]
+            self._parse_and_update(frame)
+            self._last_frame_time = time.time()
+            self._handshake_resends = 0
+            # Fed only here, so the watchdog proves real data, not just a link
+            self.ble_handle.feed_watchdog()
+            commands.append(frame[1])
+
+        return commands
+
+    def _parse_and_update(self, frame: bytes) -> None:
+        """
+        Route a checksum-verified frame to the parser for its command.
+
+        :param frame: the complete frame
+        :return: None
+        """
+        command = frame[1]
+        data = frame[3 : 3 + frame[2]]
+
+        if command == self.CMD_BATTERY_INFO:
+            self._parse_battery_info(data)
+        elif command == self.CMD_CELL_VOLTAGES:
+            self._parse_cell_voltages(data)
+        elif command == self.CMD_STATUS:
+            self._parse_status(data)
+        elif command == self.CMD_CONFIG:
+            self._parse_config(data)
+        elif command == self.CMD_VERSION:
+            self._parse_version(data)
+        else:
+            logger.debug(f"HumsiENK: ignoring response to unknown command 0x{command:02X}")
+
+    def _parse_battery_info(self, data: bytes) -> None:
+        """
+        Parse the 0x21 response (26 bytes).
+
+            voltage (4 bytes): pack voltage in mV
+            current (4 bytes): current in mA, signed
+            soc (1 byte): state of charge in %
+            soh (1 byte): state of health in %
+            capacity (4 bytes): remaining capacity in mAh
+            capacity_total (4 bytes): rated capacity in mAh
+            cycles (2 bytes): charge cycle count
+            t1..t4, mos, environment (1 byte each): temperatures in °C, signed
+
+        The FET states are not in this response, they come from 0x20.
+
+        :param data: the frame payload
+        :return: None
+        """
+        if len(data) < 26:
+            logger.warning(f"HumsiENK: battery info response too short: {len(data)} bytes")
+            return
+
+        self.voltage = int.from_bytes(data[0:4], "little") / 1000
+        self.current = int.from_bytes(data[4:8], "little", signed=True) / 1000
+        self.soc = data[8]
+        self.soh = data[9] if data[9] <= 100 else None
+        self.capacity_remain = int.from_bytes(data[10:14], "little") / 1000
+
+        capacity_total = int.from_bytes(data[14:18], "little") / 1000
+        if capacity_total > 0:
+            self.capacity = capacity_total
+
+        self.history.charge_cycles = int.from_bytes(data[18:20], "little")
+
+        # Temperatures are signed bytes; the environment sensor in data[25] has
+        # no D-Bus path and is not published.
+        for sensor, index in ((1, 20), (2, 21), (3, 22), (4, 23), (0, 24)):
+            self.to_temperature(sensor, data[index] - 256 if data[index] > 127 else data[index])
+
+        logger.debug(
+            f"HumsiENK: {self.voltage:.2f} V, {self.current:.2f} A, {self.soc} %, "
+            f"{self.capacity_remain:.1f}/{self.capacity:.1f} Ah, {self.history.charge_cycles} cycles"
+        )
+
+    def _parse_cell_voltages(self, data: bytes) -> None:
+        """
+        Parse the 0x22 response (up to 48 bytes).
+
+        Up to 24 cell slots of 2 bytes each, in mV. The cells in use are
+        contiguous from the start, so the first slot outside the plausible
+        range marks the end of the string.
+
+        :param data: the frame payload
+        :return: None
+        """
+        millivolts = [int.from_bytes(data[i : i + 2], "little") for i in range(0, min(len(data), 48) - 1, 2)]
+
+        cell_count = 0
+        for millivolt in millivolts:
+            if not 1000 <= millivolt <= 5000:
+                break
+            cell_count += 1
+
+        if cell_count == 0:
+            logger.debug("HumsiENK: cell voltage response contains no plausible cells")
+            return
+
+        if cell_count != self.cell_count:
+            logger.info(f"HumsiENK: detected {cell_count} cells (was {self.cell_count})")
+            self.cell_count = cell_count
+
+        while len(self.cells) < cell_count:
+            self.cells.append(Cell(False))
+        del self.cells[cell_count:]
+
+        for index in range(cell_count):
+            self.cells[index].voltage = millivolts[index] / 1000
+
+        # self.voltage is deliberately left alone: the pack voltage reported by
+        # 0x21 is more accurate than the sum of the rounded cell voltages.
+
+    def _parse_status(self, data: bytes) -> None:
+        """
+        Parse the 0x20 response (14 bytes).
+
+            bytes 0-3: runtime (days: 2, hours: 1, minutes: 1), not published
+            bytes 4-7: operation status flags (32 bit, see below)
+            bytes 8-10: cell balancing bitmap (24 bit)
+            bytes 11-13: cell disconnect bitmap (24 bit)
+
+        Operation status flags, charge section:
+
+            bit 0: charge overcurrent protection
+            bit 1: charge over-temperature protection
+            bit 2: charge under-temperature protection
+            bit 3: cell overvoltage protection
+            bit 4: pack overvoltage protection
+            bit 5: analogue front end error
+            bit 6: charging stopped
+            bit 7: charge FET state (1 = on)
+            bit 8: charge overcurrent warning
+            bit 9: charge over-temperature warning
+            bit 10: charge under-temperature warning
+            bit 11: cell overvoltage warning
+            bit 12: pack overvoltage warning
+            bit 13: voltage difference warning
+            bit 14: voltage difference too large
+            bit 15: heater state (1 = on)
+
+        Discharge section:
+
+            bit 16: discharge overcurrent protection
+            bit 17: discharge over-temperature protection
+            bit 18: discharge under-temperature protection
+            bit 19: cell undervoltage protection
+            bit 20: short circuit protection
+            bit 21: pack undervoltage protection
+            bit 22: discharging stopped
+            bit 23: discharge FET state (1 = on)
+            bit 24: discharge overcurrent warning
+            bit 25: discharge over-temperature warning
+            bit 26: discharge under-temperature warning
+            bit 27: cell undervoltage warning
+            bit 28: pack undervoltage warning
+            bit 29: MOSFET over-temperature warning
+            bit 30: MOSFET over-temperature protection
+            bit 31: pre-discharge FET on
+
+        The word is four bytes of one byte each: charge protection, charge
+        warning, discharge protection, discharge warning. Bit 7 of each byte is
+        a switch state rather than a condition. Bits 3, 5, 6, 13, 14, 19, 27 and
+        31 are documented upstream but the vendor app never reads them, so their
+        labels are taken on the upstream maintainer's authority rather than
+        verified here.
+
+        :param data: the frame payload
+        :return: None
+        """
+        if len(data) < 14:
+            logger.warning(f"HumsiENK: status response too short: {len(data)} bytes")
+            return
+
+        status = int.from_bytes(data[4:8], "little")
+
+        def alarm(protection_bit: int, warning_bit: int = None) -> int:
+            """Map a protection/warning bit pair to 0 (ok), 1 (warning) or 2 (alarm)."""
+            if status & (1 << protection_bit):
+                return 2
+            if warning_bit is not None and status & (1 << warning_bit):
+                return 1
+            return 0
+
+        self.charge_fet = bool(status & (1 << 7))
+        self.discharge_fet = bool(status & (1 << 23))
+        # The three switch bits are a set: the vendor app labels them charging
+        # switch, discharge switch and heating switch. balance_fet is left
+        # unset, because whether balancing is *allowed* is not reported; the
+        # per-cell bitmap below says only which cells are balancing right now.
+        self.heater_fet = bool(status & (1 << 15))
+
+        # The overvoltage WARNINGS (bits 11 and 12) are deliberately not
+        # published. On these packs both assert while charging to the voltage
+        # the manufacturer specifies, and hold for hours: bit 12 was set for
+        # about three hours during a charge to 14.4 V, released only once the
+        # pack had fallen to somewhere between 13.97 and 13.50 V, and bit 11
+        # behaved the same way. A signal that asserts throughout normal, in
+        # spec operation is telemetry, not an alarm, and publishing it puts a
+        # warning in the VRM alarm log on every charge cycle. Aggregators take
+        # the maximum across a bank, so one pack in absorption raises the whole
+        # bank. The protections (bits 3 and 4) are what actually open a FET and
+        # are reported in full.
+        self.protection.high_voltage = 2 if status & (1 << 4) else 0
+        self.protection.high_cell_voltage = 2 if status & (1 << 3) else 0
+
+        # The undervoltage warnings are kept, because their thresholds sit
+        # below the operating floor rather than inside it: nothing reaches them
+        # during ordinary use, so an assertion is worth surfacing.
+        self.protection.low_voltage = alarm(21, 28)
+        self.protection.low_cell_voltage = alarm(19, 27)
+
+        self.protection.cell_imbalance = alarm(14, 13)
+
+        self.protection.high_charge_current = alarm(0, 8)
+        self.protection.high_charge_temperature = alarm(1, 9)
+        self.protection.low_charge_temperature = alarm(2, 10)
+        self.protection.high_temperature = alarm(17, 25)
+        self.protection.low_temperature = alarm(18, 26)
+        self.protection.high_internal_temperature = alarm(30, 29)  # MOSFET
+
+        # A short circuit trips the same discharge path and has no D-Bus alarm
+        # of its own, so it is reported as a discharge overcurrent.
+        self.protection.high_discharge_current = 2 if status & (1 << 20) else alarm(16, 24)
+
+        balancing = int.from_bytes(data[8:11], "little")
+        for index in range(min(len(self.cells), 24)):
+            self.cells[index].balance = bool(balancing & (1 << index))
+
+        # A set disconnect bit means a cell is physically disconnected, which is
+        # a wiring fault rather than a battery condition. The vendor app reads
+        # this field but never shows it.
+        disconnected = int.from_bytes(data[11:14], "little")
+        # Bit 5 is the analogue front end, the part that measures the cells. A
+        # fault there means the readings themselves are untrustworthy, which is
+        # the same class of problem as a disconnected cell.
+        self.protection.internal_failure = 2 if (disconnected or status & (1 << 5)) else 0
+        if disconnected:
+            cells = [index + 1 for index in range(min(len(self.cells), 24)) if disconnected & (1 << index)]
+            logger.error(f"HumsiENK: cells reported as disconnected: {cells}")
+
+        logger.debug(f"HumsiENK: charge FET {self.charge_fet}, discharge FET {self.discharge_fet}, heater {self.heater_fet}")
+
+    def _parse_config(self, data: bytes) -> None:
+        """
+        Parse the 0x58 response (44 bytes).
+
+        22 little-endian 16-bit values: cell count, rated capacity in 0.01 Ah,
+        then the protection thresholds with their recovery points and delays —
+        cell overvoltage and undervoltage in mV, charge and discharge
+        overcurrent in 0.1 A, and the temperature limits in deciKelvin.
+
+        :param data: the frame payload
+        :return: None
+        """
+        if len(data) < 44:
+            logger.warning(f"HumsiENK: config response too short: {len(data)} bytes")
+            return
+
+        values = [int.from_bytes(data[i : i + 2], "little") for i in range(0, 44, 2)]
+        cell_count = values[0]
+        capacity = values[1] / 100
+        cell_max_voltage = values[2] / 1000
+        cell_min_voltage = values[5] / 1000
+        max_charge_current = values[8] / 10
+        max_discharge_current = values[10] / 10
+        # Vendor scaling for the temperature limits: (raw - 2731) / 10 -> °C
+        charge_temp_max = (values[14] - 2731) / 10
+        charge_temp_min = (values[16] - 2731) / 10
+        discharge_temp_max = (values[18] - 2731) / 10
+        discharge_temp_min = (values[20] - 2731) / 10
+
+        if 0 < cell_count <= 24:
+            self.cell_count = cell_count
+        if capacity > 0:
+            self.capacity = capacity
+        # get DVCC values from BMS if the user wants to use them and they are
+        # available. Left unset otherwise, so the base class derives them from
+        # the configured cell voltages. Opting in is worth understanding here:
+        # this BMS reports its protection trip points, not charge targets, so
+        # the charge voltage becomes the voltage at which the BMS opens the
+        # charge FET.
+        if USE_BMS_DVCC_VALUES:
+            if cell_max_voltage > 0 and cell_count > 0:
+                self.max_battery_voltage = round(cell_max_voltage * cell_count, 2)
+            if cell_min_voltage > 0 and cell_count > 0:
+                self.min_battery_voltage = round(cell_min_voltage * cell_count, 2)
+            if max_charge_current > 0:
+                self.max_battery_charge_current = max_charge_current
+            if max_discharge_current > 0:
+                self.max_battery_discharge_current = max_discharge_current
+
+        logger.info(
+            f"HumsiENK: config {cell_count}S {capacity} Ah, "
+            f"cell {cell_min_voltage}-{cell_max_voltage} V, "
+            f"charge {max_charge_current} A at {charge_temp_min}-{charge_temp_max} °C, "
+            f"discharge {max_discharge_current} A at {discharge_temp_min}-{discharge_temp_max} °C"
+        )
+
+    def _parse_version(self, data: bytes) -> None:
+        """
+        Parse the 0xF5 response, an ASCII firmware version string.
+
+        :param data: the frame payload
+        :return: None
+        """
+        version = "".join(chr(byte) for byte in data if 32 <= byte <= 126)
+        if version:
+            self.hardware_version = f"HumsiENK v{version}"
+            logger.info(f"HumsiENK: firmware version {version}")
+        else:
+            logger.warning(f"HumsiENK: could not decode the firmware version from {data.hex()}")

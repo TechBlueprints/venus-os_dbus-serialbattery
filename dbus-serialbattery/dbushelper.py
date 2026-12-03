@@ -36,6 +36,64 @@ def _adjust_temperature(value, adjustment):
     return (value * adjustment[1]) + adjustment[0]
 
 
+# ── Publish gate ─────────────────────────────────────────────────────────
+#
+# Per-path significance thresholds: a numeric value is only re-published
+# when it has moved at least this far from the LAST PUBLISHED value, so
+# sensor flicker stops generating D-Bus traffic while cumulative drift
+# still gets through (the comparison base is not updated on suppression,
+# so the published value is never more than one threshold away from the
+# measured one, no matter how long the drift takes).
+#
+# Deliberately UNGATED (not listed here, so they only get the plain
+# unchanged-value deduplication): everything under /Info (CVL/CCL/DCL feed
+# the charge control loop — a stale limit is a control error), everything
+# under /Alarms (discrete state that must be exact and immediate), /Soc
+# (ESS reads it against MinimumSocLimit), cell voltages and cell-voltage
+# extremes (balance displays read them), FET/balance flags, counters and
+# all string paths.
+PUBLISH_GATE_THRESHOLDS = {
+    "/Dc/0/Voltage": 0.01,  # V — one step of the published 2-decimal value, so effectively dedup only
+    "/Dc/0/Current": 0.1,  # A — far below BMS shunt noise; bounded 0.1 A display error
+    "/Dc/0/Power": 5.0,  # W — derived from V*I, wobbles the most; ~0.1 A at 48 V
+    "/Dc/0/Temperature": 0.2,  # °C — telemetry/display only, alarms are computed from the raw value
+    "/System/Temperature1": 0.2,  # °C
+    "/System/Temperature2": 0.2,  # °C
+    "/System/Temperature3": 0.2,  # °C
+    "/System/Temperature4": 0.2,  # °C
+    "/System/MOSTemperature": 0.5,  # °C — pure telemetry
+    "/TimeToGo": 60,  # s — an estimate whose own noise is far larger than a minute
+    "/ConsumedAmphours": 0.1,  # Ah — monotonically drifting, so it always publishes eventually
+    "/Capacity": 0.1,  # Ah
+}
+
+# Absorbs binary float representation error when comparing against a
+# threshold: values are published pre-rounded, so an exact one-step change
+# such as 4.34 -> 4.35 can compute as 0.00999999999999978 and would
+# otherwise be swallowed by a 0.01 gate.
+_GATE_TOLERANCE = 1e-9
+
+# Drop the publish cache at least this often, so a value that has been held
+# just below its gate threshold is re-published even if it never crosses it.
+# Unchanged values are still not re-sent: velib suppresses a write equal to
+# the value it already holds, so this is not a liveness signal.
+PUBLISH_HEARTBEAT_S = 900
+
+# The Victron ESS settings below /Settings/CGwacs change rarely, but reading
+# them is a recursive D-Bus introspection walk (an Introspect plus a GetValue
+# per child, dozens of calls). Re-read them at most this often.
+CGWACS_SETTINGS_CACHE_S = 300
+
+
+def _is_gateable_number(value) -> bool:
+    """True for real numbers only.
+
+    ``bool`` is a subclass of ``int`` in Python but is never a measurement,
+    so it must never be compared against a significance threshold.
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class _CachedDbusProxy:
     """Thin proxy around VeDbusService that suppresses redundant D-Bus writes.
 
@@ -47,21 +105,73 @@ class _CachedDbusProxy:
 
     This proxy keeps a lightweight in-process cache and only forwards
     the write to the real service when the new value differs from the
-    last written one, eliminating the majority of D-Bus traffic while
-    remaining fully transparent for reads and method calls.
+    last written one — and, for paths listed in PUBLISH_GATE_THRESHOLDS,
+    differs *significantly* — eliminating the majority of D-Bus traffic
+    while remaining fully transparent for reads and method calls.
+
+    Used as a context manager it additionally batches: writes made inside
+    a ``with`` block are collected in a velib ``ServiceContext`` and emitted
+    as one ``ItemsChanged`` signal on exit, instead of one
+    ``PropertiesChanged`` per path. Writes made outside a block are
+    forwarded to the service immediately, exactly as before.
     """
 
-    __slots__ = ("_svc", "_cache")
+    __slots__ = ("_svc", "_cache", "_contexts", "_last_heartbeat")
 
     def __init__(self, svc):
         self._svc = svc
         self._cache: dict = {}
+        # Stack of open velib ServiceContexts, mirroring the service's own
+        # rate-limiter stack so nested ``with`` blocks behave identically.
+        self._contexts: list = []
+        self._last_heartbeat: float = time()
+
+    def __enter__(self):
+        if not self._contexts:
+            # Heartbeat, evaluated only when the outermost block opens: drop
+            # the cache periodically so a value held just below its gate
+            # threshold is forwarded again during the next cycle. velib still
+            # drops any value that has not changed, so only such held-back
+            # values produce a signal.
+            now = time()
+            if now - self._last_heartbeat >= PUBLISH_HEARTBEAT_S:
+                self._last_heartbeat = now
+                self._cache.clear()
+        self._contexts.append(self._svc.__enter__())
+        return self
+
+    def __exit__(self, *exc):
+        # Mirrors velib's nesting behaviour: each ``__exit__`` flushes the
+        # context its matching ``__enter__`` opened, after which writes fall
+        # back to the enclosing context, or straight to the service when the
+        # outermost block closes.
+        if self._contexts:
+            self._contexts.pop()
+        return self._svc.__exit__(*exc)
 
     def __setitem__(self, path, value):
         prev = self._cache.get(path, _SENTINEL)
-        if prev is not value and prev != value:
-            self._cache[path] = value
-            self._svc[path] = value
+        if prev is value or prev == value:
+            return
+        # NaN is not equal to itself, so an unchanged NaN passes the equality
+        # check above, and the threshold comparison below is False for NaN as
+        # well - without this guard it would be republished every cycle,
+        # forever. Treat NaN following NaN as unchanged.
+        if prev != prev and value != value:
+            return
+        if prev is not _SENTINEL and _is_gateable_number(value) and _is_gateable_number(prev):
+            threshold = PUBLISH_GATE_THRESHOLDS.get(path)
+            if threshold is not None and abs(value - prev) < threshold - _GATE_TOLERANCE:
+                # Sub-threshold flicker: suppress the write and deliberately
+                # keep the old cache entry as the comparison base, so slow
+                # cumulative drift still crosses the gate eventually instead
+                # of being reset on every cycle.
+                return
+        self._cache[path] = value
+        # Inside a ``with`` block the write is staged on the innermost
+        # ServiceContext and flushed as part of its ItemsChanged signal.
+        target = self._contexts[-1] if self._contexts else self._svc
+        target[path] = value
 
     def __getitem__(self, path):
         return self._svc[path]
@@ -157,6 +267,26 @@ class DbusHelper:
         self.settings_saved_last_time: int = 0
         """
         Last time the history values were calculated.
+        """
+        self.last_seen_saved_last_time: int = 0
+        """
+        Last time the LastSeen dbus setting was refreshed.
+        """
+        self.cgwacs_settings_cache: tuple = None
+        """
+        Cached (BatteryLife, Hub4Mode) settings read from com.victronenergy.settings.
+        """
+        self.cgwacs_settings_cache_time: int = 0
+        """
+        Timestamp of the last /Settings/CGwacs read, see CGWACS_SETTINGS_CACHE_S.
+        """
+        self.time_since_last_full_charge_published_last_time: int = 0
+        """
+        Last time /History/TimeSinceLastFullCharge was published.
+        """
+        self.time_since_last_full_charge_published_timestamp = _SENTINEL
+        """
+        history.timestamp_last_full_charge at the last publish of /History/TimeSinceLastFullCharge.
         """
         self.telemetry_upload_error_count: int = 0
         self.telemetry_upload_interval: int = 60 * 60 * 3  # 3 hours
@@ -621,6 +751,23 @@ class DbusHelper:
         self._dbusservice.add_path("/ErrorCode", self.battery.error_code, writeable=True)
         self._dbusservice.add_path("/ConnectionInformation", "")
 
+        # Measurement topology declarations, so consumers that sum battery
+        # services can tell two batteries from two views of the same pack (e.g.
+        # its BMS and a SmartShunt on its terminals) instead of counting it twice.
+        # Kind "direct": this service publishes its own sensor readings.
+        # PhysicalDevice: stable, opaque ID of the pack; same ID = same pack.
+        # PeerServices/LineAuthority: the paired service measuring the same pack,
+        # declared on its behalf because Victron's services cannot declare
+        # themselves. Without a pairing both are omitted rather than set to None:
+        # the peer set is fixed at registration, and Kind already marks a
+        # service that speaks this vocabulary.
+        self._dbusservice.add_path("/Measurement/Kind", "direct")
+        self._dbusservice.add_path("/Measurement/PhysicalDevice", "battery:" + self.bms_id)
+        paired_service = getattr(self.battery, "get_paired_sensor_device", lambda: None)()
+        if paired_service is not None:
+            self._dbusservice.add_path("/Measurement/PeerServices", paired_service)
+            self._dbusservice.add_path("/Measurement/LineAuthority", paired_service)
+
         # Create static battery info
         self._dbusservice.add_path(
             "/Info/BatteryLowVoltage",
@@ -686,8 +833,8 @@ class DbusHelper:
             writeable=True,
             gettextcallback=lambda p, v: "{:0.0f}Ah".format(v),
         )
-        # add original BMS capacity values for comparing when SOC_CALCULATION overrides them
-        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None:
+        # add original BMS capacity values for comparing when SOC_CALCULATION or a sensor overrides them
+        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None or utils.FALLBACK_SENSOR_DBUS_PATH_SOC is not None:
             self._dbusservice.add_path(
                 "/CapacityBms",
                 None,
@@ -703,8 +850,9 @@ class DbusHelper:
 
         # Create SOC, DC and System items
         self._dbusservice.add_path("/Soc", None, writeable=True)
-        # add original SOC for comparing
-        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None:
+        # add original SOC for comparing (also when the fallback sensor can
+        # take over SoC serving, so the BMS-vs-shunt step stays visible)
+        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None or utils.FALLBACK_SENSOR_DBUS_PATH_SOC is not None:
             self._dbusservice.add_path("/SocBms", None, writeable=True)
 
         self._dbusservice.add_path("/Soh", None, writeable=True)
@@ -930,12 +1078,16 @@ class DbusHelper:
         RETRY_CYCLE_SHORT_COUNT = 10
         RETRY_CYCLE_LONG_COUNT = 60
         recovery_failed = False
+        # a battery can request a restart while refresh_data() is still
+        # succeeding, where the disconnect branch below never ran
+        time_since_first_error = 0
 
         try:
             # Call the battery's refresh_data function
             _refresh_start = time()
             result = self.battery.refresh_data()
             self.battery.last_refresh_duration = time() - _refresh_start
+            utils.capture_decoded_data(self.battery.port, self.battery.last_refresh_duration, result, self.battery)
 
             # Check if external sensor is still connected
             if utils.EXTERNAL_SENSOR_DBUS_DEVICE is not None and (
@@ -1005,30 +1157,15 @@ class DbusHelper:
                 # Manage battery state, if not set to error (10)
                 # change state from initializing to running, if there is no error
                 if self.battery.state == 0:
-                    self.battery.state = 1  # default to Charging until we know current direction
+                    self.battery.state = 9
 
                 # change state from running to standby, if charging and discharging is not allowed
-                if self.battery.state in (1, 2, 5, 9) and not self.battery.get_allow_to_charge() and not self.battery.get_allow_to_discharge():
+                if self.battery.state == 9 and not self.battery.get_allow_to_charge() and not self.battery.get_allow_to_discharge():
                     self.battery.state = 14
 
                 # change state from standby to running, if charging or discharging is allowed
                 if self.battery.state == 14 and (self.battery.get_allow_to_charge() or self.battery.get_allow_to_discharge()):
-                    self.battery.state = 1
-
-                # Set battery state based on actual current direction
-                # 1 = Charging, 2 = Discharging, 5 = Float (Charging)
-                if self.battery.state not in (0, 10, 14):
-                    if self.battery.current is not None:
-                        if self.battery.current < -0.5:
-                            self.battery.state = 2  # Discharging
-                        elif self.battery.current > 0.5:
-                            # Preserve Float (5) if charge_mode says Float
-                            if self.battery.charge_mode is not None and self.battery.charge_mode.startswith("Float"):
-                                self.battery.state = 5  # Float
-                            else:
-                                self.battery.state = 1  # Charging
-                        else:
-                            self.battery.state = 0  # Idle
+                    self.battery.state = 9
 
             else:
                 # update error variables
@@ -1044,11 +1181,16 @@ class DbusHelper:
 
                     # check if the cell voltages are good to go for some minutes
                     if self.cell_voltages_good is None:
+                        # unread cell voltages (None) count as not-good: a battery
+                        # that registered its service without ever reaching the BMS
+                        # has no basis to run blind past the recovery window
+                        min_cell_voltage = self.battery.get_min_cell_voltage()
+                        max_cell_voltage = self.battery.get_max_cell_voltage()
                         self.cell_voltages_good = (
-                            True
-                            if self.battery.get_min_cell_voltage() > utils.BLOCK_ON_DISCONNECT_VOLTAGE_MIN
-                            and self.battery.get_max_cell_voltage() < utils.BLOCK_ON_DISCONNECT_VOLTAGE_MAX
-                            else False
+                            min_cell_voltage is not None
+                            and max_cell_voltage is not None
+                            and min_cell_voltage > utils.BLOCK_ON_DISCONNECT_VOLTAGE_MIN
+                            and max_cell_voltage < utils.BLOCK_ON_DISCONNECT_VOLTAGE_MAX
                         )
 
                     # set disconnect threshold time
@@ -1071,22 +1213,16 @@ class DbusHelper:
                             )
 
                             if not utils.BLOCK_ON_DISCONNECT:
+                                min_cell_voltage = self.battery.get_min_cell_voltage()
+                                max_cell_voltage = self.battery.get_max_cell_voltage()
+                                min_text = "unread" if min_cell_voltage is None else f"{min_cell_voltage:.3f} V"
+                                max_text = "unread" if max_cell_voltage is None else f"{max_cell_voltage:.3f} V"
                                 logger.error(
-                                    "    |- Cell voltages are"
-                                    + ("" if self.cell_voltages_good else " NOT")
-                                    + " in a safe threshold to proceed with charging/discharging without communication to the battery."
-                                )
-                                logger.error(
-                                    "    |- "
-                                    + f"Min cell voltage: {self.battery.get_min_cell_voltage():.3f} > "
-                                    + f"Min Threshold: {utils.BLOCK_ON_DISCONNECT_VOLTAGE_MIN:.3f} --> "
-                                    + ("OK" if self.battery.get_min_cell_voltage() > utils.BLOCK_ON_DISCONNECT_VOLTAGE_MIN else "NOT OK")
-                                )
-                                logger.error(
-                                    "    |- "
-                                    + f"Max cell voltage: {self.battery.get_max_cell_voltage():.3f} < "
-                                    + f"Max threshold: {utils.BLOCK_ON_DISCONNECT_VOLTAGE_MAX:.3f} --> "
-                                    + ("OK" if self.battery.get_max_cell_voltage() < utils.BLOCK_ON_DISCONNECT_VOLTAGE_MAX else "NOT OK")
+                                    # unread cells must not crash the log line (#508 None-safety) in #520's one-line form
+                                    f"    |- Cell voltages are{'' if self.cell_voltages_good else ' NOT'} in a safe threshold to proceed"
+                                    + " without communication to the battery: "
+                                    + f"min {min_text} (> {utils.BLOCK_ON_DISCONNECT_VOLTAGE_MIN:.3f} V), "
+                                    + f"max {max_text} (< {utils.BLOCK_ON_DISCONNECT_VOLTAGE_MAX:.3f} V)"
                                 )
 
                             self.battery.init_values()
@@ -1099,18 +1235,47 @@ class DbusHelper:
                         + f"Threshold: {self.battery.get_seconds_to_string(self.disconnect_threshold, 3)}"
                     )
 
+                    # While fallback coverage exists, the outage's one voice is the
+                    # wrapper's own BmsCable warning, delayed by
+                    # FALLBACK_BMS_CABLE_WARN_MINUTES: that config is a promise, and
+                    # this 60 s flapping warning would break it with a push for
+                    # radio blips whose total data loss is seconds. guarding asks
+                    # whether coverage is ENGAGED and gates the fast exit below;
+                    # the warning gates on covering - coverage EXISTS - because
+                    # serving deliberately waits out a freshness window after a
+                    # drop, and a warning evaluated inside that window would leak.
+                    # When coverage ends, both run as stock. Batteries without the
+                    # fallback feature have neither attribute and are untouched.
+                    fallback_guarding = getattr(self.battery, "fallback_guarding", None)
+                    fallback_guarding = bool(fallback_guarding()) if callable(fallback_guarding) else False
+                    fallback_covering = getattr(self.battery, "fallback_covering", None)
+                    fallback_covering = bool(fallback_covering()) if callable(fallback_covering) else fallback_guarding
+
                     # set BMS cable alarm to warning
                     self.bms_cable_alarm = (
                         1
-                        if self.error["timestamp_last"] is not None
+                        if not fallback_covering
+                        and self.error["timestamp_last"] is not None
                         and self.error["timestamp_first"] is not None
                         and 60 < self.error["timestamp_last"] - self.error["timestamp_first"]
                         else 0
                     )
 
                     # Exit if recovery time exceeded and
-                    # if BLOCK_ON_DISCONNECT is enabled or cell voltages are unsafe
-                    if time_since_first_error >= RETRY_CYCLE_LONG_COUNT and (utils.BLOCK_ON_DISCONNECT or not self.cell_voltages_good):
+                    # if BLOCK_ON_DISCONNECT is enabled or cell voltages are unsafe.
+                    # A guarding fallback vetoes the cell-voltage fast path, and only
+                    # that: the fast exit reasons "running blind near the limits, so
+                    # restart hard and early", and a fallback serving live in-band
+                    # data means the premise is false. Everything that fires on a
+                    # true fact - the flapping warning above, the 30 min ladder, the
+                    # exit's own cable alarm - stays exactly as stock, because an
+                    # alarm with a valid reason must fire even while the system is
+                    # safe. BLOCK_ON_DISCONNECT is an explicit operator choice and
+                    # is never vetoed. Batteries without the fallback feature do not
+                    # have the attribute and keep stock behavior.
+                    if time_since_first_error >= RETRY_CYCLE_LONG_COUNT and (
+                        utils.BLOCK_ON_DISCONNECT or (not self.cell_voltages_good and not fallback_guarding)
+                    ):
                         recovery_failed = True
                     # Exit if extended recovery time exceeded
                     # This is only possible if cell voltages are good and BLOCK_ON_DISCONNECT is disabled else it would have exited earlier
@@ -1123,11 +1288,23 @@ class DbusHelper:
             # upload telemetry data
             self.telemetry_upload()
 
+            # a battery can ask for a driver restart when its own recovery
+            # ladder is exhausted, even while it still has values to publish
+            if getattr(self.battery, "restart_requested", False):
+                recovery_failed = True
+
             # check if recovery failed and exit the loop to restart the driver
             # do this after publishing to dbus to set the alert from warning to error state
             if recovery_failed:
-                # set BMS cable alarm to error before exiting
-                self._dbusservice["/Alarms/BmsCable"] = 2
+                # A BLE gap with a healthy fallback serving is degraded
+                # visibility, not an outage: the system still decides sensibly
+                # from the shunt, and FALLBACK_BMS_CABLE_WARN_MINUTES marks
+                # where that stops being true. An exit while guarding is a
+                # quiet restart; the cable alarm fires only when the fallback
+                # itself can no longer vouch.
+                guarding = getattr(self.battery, "fallback_guarding", None)
+                guarding = bool(guarding()) if callable(guarding) else False
+                self._dbusservice["/Alarms/BmsCable"] = 0 if guarding else 2
                 logger.error(f">>> Battery did not recover in {time_since_first_error} s. Exit driver...")
                 loop.quit()
 
@@ -1139,21 +1316,38 @@ class DbusHelper:
         """
         Publishes the battery data to dbus and refresh it.
         """
+        # Emit all of this cycle's changes as a single batched ItemsChanged
+        # signal instead of one PropertiesChanged per changed path.
+        with self._dbusservice:
+            self._publish_dbus_values()
+
+    def _publish_dbus_values(self) -> None:
+        """
+        Write the battery data to the dbus service.
+
+        Split out of :meth:`publish_dbus` so that the batching context stays
+        a thin wrapper around the value writes.
+        """
         self._dbusservice["/System/NrOfCellsPerBattery"] = self.battery.cell_count
-        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None:
+        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None or utils.FALLBACK_SENSOR_DBUS_PATH_SOC is not None:
             self._dbusservice["/Soc"] = round(self.battery.soc_calc, 2) if self.battery.soc_calc is not None else None
             # add original SOC for comparing
             self._dbusservice["/SocBms"] = round(self.battery.soc, 2) if self.battery.soc is not None else None
         else:
-            self._dbusservice["/Soc"] = round(self.battery.soc_calc, 2) if self.battery.soc is not None else None
+            # guard on the value that is actually published: soc_calc mirrors
+            # soc here, unless a battery serves the SoC from somewhere else
+            self._dbusservice["/Soc"] = round(self.battery.soc_calc, 2) if self.battery.soc_calc is not None else None
         self._dbusservice["/Soh"] = round(self.battery.soh, 2) if self.battery.soh is not None else None
-        self._dbusservice["/Dc/0/Voltage"] = round(self.battery.voltage, 2) if self.battery.voltage is not None else None
+        # published through the getter, like current, SoC and temperature, so a
+        # battery can source the voltage from somewhere other than the BMS
+        voltage = self.battery.get_voltage()
+        self._dbusservice["/Dc/0/Voltage"] = round(voltage, 2) if voltage is not None else None
         self._dbusservice["/Dc/0/Current"] = round(self.battery.current_calc, 2) if self.battery.current_calc is not None else None
         self._dbusservice["/Dc/0/Power"] = round(self.battery.power_calc, 2) if self.battery.power_calc is not None else None
         self._dbusservice["/Dc/0/Temperature"] = self.battery.get_temperature()
         self._dbusservice["/Capacity"] = self.battery.get_capacity_remain()
         self._dbusservice["/ConsumedAmphours"] = self.battery.get_capacity_consumed()
-        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None:
+        if utils.SOC_CALCULATION or utils.EXTERNAL_SENSOR_DBUS_PATH_SOC is not None or utils.FALLBACK_SENSOR_DBUS_PATH_SOC is not None:
             self._dbusservice["/CapacityBms"] = self.battery.get_capacity_remain_bms()
             self._dbusservice["/ConsumedAmphoursBms"] = self.battery.get_capacity_consumed_bms()
 
@@ -1194,6 +1388,9 @@ class DbusHelper:
         # https://github.com/victronenergy/veutil/blob/master/src/qt/bms_error.cpp
         self._dbusservice["/ErrorCode"] = self.battery.error_code
         self._dbusservice["/ConnectionInformation"] = self.battery.connection_info
+        # re-published every cycle, not only at setup: a battery can change what
+        # it is connected to at runtime (a fallback sensor taking over and back)
+        self._dbusservice["/Mgmt/Connection"] = self.battery.connection_name()
 
         self._dbusservice["/History/DeepestDischarge"] = (
             abs(self.battery.history.deepest_discharge) * -1 if self.battery.history.deepest_discharge is not None else None
@@ -1209,9 +1406,17 @@ class DbusHelper:
         self._dbusservice["/History/MaximumVoltage"] = self.battery.history.maximum_voltage
         self._dbusservice["/History/MinimumCellVoltage"] = self.battery.history.minimum_cell_voltage
         self._dbusservice["/History/MaximumCellVoltage"] = self.battery.history.maximum_cell_voltage
-        self._dbusservice["/History/TimeSinceLastFullCharge"] = (
-            int(time()) - self.battery.history.timestamp_last_full_charge if self.battery.history.timestamp_last_full_charge is not None else None
-        )
+        # This value grows every second, so publishing it on every poll would send a D-Bus
+        # change signal on every poll. Publish it at most every 60 seconds, and at once when
+        # the timestamp of the last full charge changes
+        timestamp_last_full_charge = self.battery.history.timestamp_last_full_charge
+        if (
+            timestamp_last_full_charge != self.time_since_last_full_charge_published_timestamp
+            or int(time()) - self.time_since_last_full_charge_published_last_time >= 60
+        ):
+            self._dbusservice["/History/TimeSinceLastFullCharge"] = int(time()) - timestamp_last_full_charge if timestamp_last_full_charge is not None else None
+            self.time_since_last_full_charge_published_last_time = int(time())
+            self.time_since_last_full_charge_published_timestamp = timestamp_last_full_charge
         self._dbusservice["/History/AutomaticSyncs"] = self.battery.history.automatic_syncs
         self._dbusservice["/History/LowVoltageAlarms"] = self.battery.history.low_voltage_alarms
         self._dbusservice["/History/HighVoltageAlarms"] = self.battery.history.high_voltage_alarms
@@ -1245,9 +1450,14 @@ class DbusHelper:
 
         # Voltage control
         self._dbusservice["/Info/BatteryLowVoltage"] = self.battery.min_battery_voltage
-        self._dbusservice["/Info/MaxChargeVoltage"] = (
-            round(self.battery.control_voltage + utils.VOLTAGE_DROP, 2) if self.battery.control_voltage is not None else None
-        )
+        # Skip the None write for the same reason as the currents below, and
+        # then some: velib publishes None as *invalid* rather than refusing
+        # it, silently, so a consumer taking a bank minimum over its
+        # constituents gets an invalid limit out and hands it to DVCC. The
+        # configured maximum set at add_path() stays in place until
+        # manage_charge_voltage() has a real one.
+        if self.battery.control_voltage is not None:
+            self._dbusservice["/Info/MaxChargeVoltage"] = round(self.battery.control_voltage + utils.VOLTAGE_DROP, 2)
         self._dbusservice["/Info/MaxChargeCellVoltage"] = (
             round(self.battery.max_battery_voltage / self.battery.cell_count, 3)
             if self.battery.max_battery_voltage is not None and self.battery.cell_count is not None
@@ -1307,7 +1517,16 @@ class DbusHelper:
         self._dbusservice["/Alarms/LowChargeTemperature"] = self.battery.protection.low_charge_temperature
         self._dbusservice["/Alarms/HighTemperature"] = self.battery.protection.high_temperature
         self._dbusservice["/Alarms/LowTemperature"] = self.battery.protection.low_temperature
-        self._dbusservice["/Alarms/BmsCable"] = self.bms_cable_alarm if utils.BMS_CABLE_ALARM else 0
+        # a battery can raise a cable alarm of its own: while a fallback sensor
+        # is serving, values keep arriving and this helper sees no error at all
+        covering = getattr(self.battery, "fallback_covering", None)
+        covering = bool(covering()) if callable(covering) else False
+        wrapper_cable_alarm = getattr(self.battery, "bms_cable_alarm", 0) or 0
+        # While coverage exists the wrapper's delayed warning is the one voice;
+        # without it a leaked helper warning latches for the next 60 s even
+        # though the condition that set it is already gone.
+        bms_cable_alarm = wrapper_cable_alarm if covering else max(self.bms_cable_alarm, wrapper_cable_alarm)
+        self._dbusservice["/Alarms/BmsCable"] = bms_cable_alarm if utils.BMS_CABLE_ALARM else 0
         self._dbusservice["/Alarms/HighInternalTemperature"] = self.battery.protection.high_internal_temperature
         self._dbusservice["/Alarms/FuseBlown"] = self.battery.protection.fuse_blown
 
@@ -1375,17 +1594,22 @@ class DbusHelper:
                 # Update TimeToGo item
                 if utils.TIME_TO_GO_ENABLE and percent_per_seconds is not None:
 
-                    # Get settings from dbus
-                    settings_battery_life = self.get_settings_with_values(
-                        get_bus(VICTRON_SETTINGS_DBUS_NAME),
-                        VICTRON_SETTINGS_DBUS_NAME,
-                        "/Settings/CGwacs/BatteryLife",
-                    )
-                    settings_hub4mode = self.get_settings_with_values(
-                        get_bus(VICTRON_SETTINGS_DBUS_NAME),
-                        VICTRON_SETTINGS_DBUS_NAME,
-                        "/Settings/CGwacs/Hub4Mode",
-                    )
+                    # Get settings from dbus, cached for CGWACS_SETTINGS_CACHE_S
+                    if self.cgwacs_settings_cache is None or int(time()) - self.cgwacs_settings_cache_time >= CGWACS_SETTINGS_CACHE_S:
+                        self.cgwacs_settings_cache = (
+                            self.get_settings_with_values(
+                                get_bus(VICTRON_SETTINGS_DBUS_NAME),
+                                VICTRON_SETTINGS_DBUS_NAME,
+                                "/Settings/CGwacs/BatteryLife",
+                            ),
+                            self.get_settings_with_values(
+                                get_bus(VICTRON_SETTINGS_DBUS_NAME),
+                                VICTRON_SETTINGS_DBUS_NAME,
+                                "/Settings/CGwacs/Hub4Mode",
+                            ),
+                        )
+                        self.cgwacs_settings_cache_time = int(time())
+                    settings_battery_life, settings_hub4mode = self.cgwacs_settings_cache
 
                     hub4mode = int(settings_hub4mode["Settings"]["CGwacs"]["Hub4Mode"]) if "Settings" in settings_hub4mode else None
                     state = (
@@ -1458,6 +1682,18 @@ class DbusHelper:
         if int(time()) - self.settings_saved_last_time >= 15:
             self.save_current_battery_state()
             self.settings_saved_last_time = int(time())
+
+        # refresh LastSeen daily: setup_instance() removes entries not seen for over 30 days,
+        # which orphans the other batteries on this port once driver uptime exceeds that
+        if int(time()) - self.last_seen_saved_last_time >= 60 * 60 * 24:
+            self.set_settings(
+                get_bus(VICTRON_SETTINGS_DBUS_NAME),
+                VICTRON_SETTINGS_DBUS_NAME,
+                self.path_battery,
+                "LastSeen",
+                int(time()),
+            )
+            self.last_seen_saved_last_time = int(time())
 
         if self.battery.soc is not None:
             logger.debug("logged to dbus [%s]" % str(round(self.battery.soc, 2)))
@@ -1687,7 +1923,11 @@ class DbusHelper:
             value,
         )
         logger.debug(f'CustomName changed to "{value}" for {self.path_battery}: {result}')
-        return value if result else None
+        # Return truthy on success: VeDbusService.SetValue checks the callback
+        # return in boolean context, so returning ``value`` would reject empty
+        # strings (user clearing the field) even though set_settings persisted
+        # them. See ext/velib_python/vedbus.py:578.
+        return True if result else None
 
     def callback_soc_reset_to(self, path, value) -> int:
         """

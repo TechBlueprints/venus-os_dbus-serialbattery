@@ -5,7 +5,7 @@ import os
 import signal
 import sys
 from datetime import datetime
-from time import sleep
+from time import sleep, time
 from typing import Union
 
 from dbus.mainloop.glib import DBusGMainLoop
@@ -13,6 +13,7 @@ from gi.repository import GLib
 
 from battery import Battery
 from dbushelper import DbusHelper
+from fallback_battery import FallbackBattery
 from utils import (
     BATTERY_ADDRESSES,
     BMS_TYPE,
@@ -22,12 +23,16 @@ from utils import (
     EXTERNAL_SENSOR_DBUS_DEVICE,
     EXTERNAL_SENSOR_DBUS_PATH_CURRENT,
     EXTERNAL_SENSOR_DBUS_PATH_SOC,
+    get_bms_detection_cache_key,
     get_venus_os_version,
     get_venus_os_image_type,
     get_venus_os_device_type,
+    load_bms_detection_cache,
     logger,
     POLL_INTERVAL,
+    save_bms_detection_cache,
     validate_config_values,
+    CAPTURE_RAW_DATA,
 )
 
 # import battery classes
@@ -62,26 +67,29 @@ if "Sinowealth" in BMS_TYPE:
     from bms.sinowealth import Sinowealth
 
 supported_bms_types = [
+    # group of most popular BMS types are tried first
+    {"bms": Jkbms, "baud": 115200},
+    {"bms": Jkbms_pb, "baud": 115200, "address": b"\x01"},
+    {"bms": LltJbd, "baud": 9600, "address": b"\x00"},
+    {"bms": LltJbd_Up16s, "baud": 9600, "address": b"\x01"},
     {"bms": Daly, "baud": 9600, "address": b"\x40"},
     {"bms": Daly, "baud": 9600, "address": b"\x80"},
+    # group of less popular BMS types are tried afterwards
     {"bms": Daren485, "baud": 9600, "address": b"\x01"},
     {"bms": Daren485, "baud": 19200, "address": b"\x01"},
     {"bms": Ecs, "baud": 19200},
     {"bms": EG4_Lifepower, "baud": 9600, "address": b"\x01"},
-    {"bms": EG4_LL, "baud": 9600, "address": b"\x01"},
     {"bms": Felicity, "baud": 9600, "address": b"\x01"},
     {"bms": HeltecModbus, "baud": 9600, "address": b"\x01"},
     {"bms": HLPdataBMS4S, "baud": 9600},
-    {"bms": Jkbms, "baud": 115200},
-    {"bms": Jkbms_pb, "baud": 115200, "address": b"\x01"},
     {"bms": KS48100, "baud": 9600, "address": b"\x01"},
-    {"bms": LltJbd, "baud": 9600, "address": b"\x00"},
-    {"bms": LltJbd_Up16s, "baud": 9600, "address": b"\x01"},
     {"bms": Pace, "baud": 9600, "address": b"\x00"},
     {"bms": Renogy, "baud": 9600, "address": b"\x30"},
     {"bms": Renogy, "baud": 9600, "address": b"\xf7"},
     {"bms": Seplos, "baud": 19200, "address": b"\x00"},
     {"bms": Seplosv3, "baud": 19200},
+    # moved as last because of long recognition timeouts
+    {"bms": EG4_LL, "baud": 9600, "address": b"\x01"},
 ]
 
 # enabled only if explicitly set in config under "BMS_TYPE"
@@ -97,10 +105,71 @@ expected_bms_types = [battery_type for battery_type in supported_bms_types if ba
 logger.info("")
 logger.info("Starting dbus-serialbattery")
 
+if CAPTURE_RAW_DATA:
+    logger.warning("")
+    logger.warning("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+    logger.warning("!!! BMS_CAPTURE_RAW_DATA is enabled                   !!!")
+    logger.warning("!!! raw and decoded BMS data is being logged to disk. !!!")
+    logger.warning("!!! This is recommended only while troubleshooting    !!!")
+    logger.warning("!!! disable it again afterwards to avoid unnecessary  !!!")
+    logger.warning("!!! flash wear and disk usage.                        !!!")
+    logger.warning("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+    logger.warning("")
+
+
+def with_fallback(battery: Union[Battery, None]) -> Union[Battery, None]:
+    """
+    Wrap a battery in FallbackBattery when a fallback sensor is configured for it.
+
+    This is the fallback feature's only hook into the driver: everything the
+    feature does lives in fallback_battery.py, and an unwrapped battery behaves
+    exactly as it did before the feature existed.
+
+    :param battery: the freshly constructed battery, or None
+    :return: the battery, wrapped if a fallback sensor is mapped to it
+    """
+    if battery is None or isinstance(battery, FallbackBattery):
+        return battery
+    try:
+        if FallbackBattery.configured_for(battery):
+            return FallbackBattery(battery)
+    except Exception as e:
+        logger.error(f"Fallback sensor could not be set up for {battery.port}: {repr(e)}")
+    return battery
+
 
 # count loops
 count_for_loops = 5
 delayed_loop_count = 0
+
+# rate limit for the slow poll warning, since a stalled connection triggers it every cycle
+poll_warning_interval = 60
+poll_warning_last_time = 0
+
+
+def should_log_poll_warning(batteries, current_time: int) -> bool:
+    """
+    Check whether the slow poll warning should be logged now.
+
+    A poll that waits on a battery which is already known to be offline is that outage,
+    not a second fault, and the offline state is reported by the dbushelper. Otherwise the
+    warning is rate limited, since a stalled connection makes every cycle a slow one.
+
+    :param batteries: the battery objects of this process
+    :param current_time: current time in seconds
+    :return: True if the warning should be logged, False if it should be suppressed
+    """
+    global poll_warning_last_time
+
+    # online is None until the first successful poll, so a slow start is still reported
+    if any(battery.online is False for battery in batteries):
+        return False
+
+    if current_time - poll_warning_last_time < poll_warning_interval:
+        return False
+
+    poll_warning_last_time = current_time
+    return True
 
 
 def main():
@@ -177,7 +246,8 @@ def main():
             delayed_loop_count += 1
             if delayed_loop_count > 1:
                 remaining = count_for_loops - delayed_loop_count
-                logger.warning(f"Polling took {runtime:.3f}s (refresh {refresh_runtime:.3f}s). Increase in {remaining} cycles.")
+                if should_log_poll_warning(battery.values(), int(time())):
+                    logger.warning(f"Polling took {runtime:.3f}s (refresh {refresh_runtime:.3f}s). Increase in {remaining} cycles.")
         else:
             delayed_loop_count = 0
 
@@ -215,10 +285,87 @@ def main():
         """
         Attempts to establish a connection to the battery and returns the battery object if successful.
 
+        The BMS type that was last detected on this port (and bus address, if any) is tried
+        first, since it's cached to disk. Only if that fails 3 times does this fall back to
+        the full auto detection scan across all supported BMS types.
+
         :param _port: The port to connect to.
         :param _bus_address: The Modbus/CAN address to connect to (optional).
         :return: The battery object if a connection is established, otherwise None.
         """
+
+        def try_test(test: dict) -> Union[Battery, None]:
+            """
+            Instantiate a single BMS type/address/baud combination and run its connection test.
+
+            :param test: Entry from supported_bms_types/expected_bms_types
+            :return: The battery object if the connection test succeeds, otherwise None
+            """
+            # noinspection PyBroadException
+            try:
+                if _bus_address is not None:
+                    # Convert hex string to bytes
+                    _bms_address = bytes.fromhex(_bus_address.replace("0x", ""))
+                elif "address" in test:
+                    _bms_address = test["address"]
+                else:
+                    _bms_address = None
+
+                logger.info(
+                    "  Testing "
+                    + test["bms"].__name__
+                    + (' at address "' + bytearray_to_string(_bms_address) + '"' if _bms_address is not None else "")
+                    + (" with " + str(test["baud"]) + " baud" if "baud" in test else "")
+                )
+                batteryClass = test["bms"]
+                baud = test["baud"] if "baud" in test else None
+                # The candidate is probed UNWRAPPED: the wrapper's stash-backed
+                # test_connection() would accept whichever BMS class happens to
+                # be probed first while the BMS is unreachable. Only the class
+                # that genuinely answered gets wrapped.
+                battery: Battery = batteryClass(port=_port, baud=baud, address=_bms_address)
+                battery.set_can_transport_interface(can_transport_interface)
+                if battery.test_connection() and battery.validate_data():
+                    logger.info("-- Connection established to " + battery.__class__.__name__)
+                    return with_fallback(battery)
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                (
+                    exception_type,
+                    exception_object,
+                    exception_traceback,
+                ) = sys.exc_info()
+                file = exception_traceback.tb_frame.f_code.co_filename
+                line = exception_traceback.tb_lineno
+                logger.error("Non blocking exception occurred: " + f"{repr(exception_object)} of type {exception_type} in {file} line #{line}")
+                # Ignore any malfunction test_function()
+            return None
+
+        bms_detection_cache = load_bms_detection_cache()
+        cache_key = get_bms_detection_cache_key(_port, bytes.fromhex(_bus_address.replace("0x", "")) if _bus_address is not None else None)
+        cached_bms_name = bms_detection_cache.get(cache_key)
+
+        # Try the BMS type that was found on this port/address last time first. This is a lot
+        # faster than the full scan below, especially for BMS types that are slow to recognize.
+        if cached_bms_name:
+            cached_tests = [test for test in expected_bms_types if test["bms"].__name__ == cached_bms_name]
+            if cached_tests:
+                logger.info(f"-- Found cached BMS type '{cached_bms_name}' for {_port}, trying it first")
+                for retry in range(1, 4):
+                    logger.info(f"-- Testing cached BMS type '{cached_bms_name}': {retry} of 3 rounds")
+                    for test in cached_tests:
+                        try:
+                            battery = try_test(test)
+                        except KeyboardInterrupt:
+                            return None
+                        if battery:
+                            bms_detection_cache[cache_key] = battery.__class__.__name__
+                            save_bms_detection_cache(bms_detection_cache)
+                            return battery
+                    sleep(0.5)
+                logger.info(f"-- Cached BMS type '{cached_bms_name}' not found on {_port}, falling back to auto detection")
+
         # Try to establish communications with the battery 3 times, else exit
         retry = 1
         retries = 3
@@ -229,42 +376,14 @@ def main():
             logger.info("-- Testing BMS: " + str(retry) + " of " + str(retries) + " rounds")
             # Create a new battery object that can read the battery and run connection test
             for test in expected_bms_types:
-                # noinspection PyBroadException
                 try:
-                    if _bus_address is not None:
-                        # Convert hex string to bytes
-                        _bms_address = bytes.fromhex(_bus_address.replace("0x", ""))
-                    elif "address" in test:
-                        _bms_address = test["address"]
-                    else:
-                        _bms_address = None
-
-                    logger.info(
-                        "  Testing "
-                        + test["bms"].__name__
-                        + (' at address "' + bytearray_to_string(_bms_address) + '"' if _bms_address is not None else "")
-                        + (" with " + str(test["baud"]) + " baud" if "baud" in test else "")
-                    )
-                    batteryClass = test["bms"]
-                    baud = test["baud"] if "baud" in test else None
-                    battery: Battery = batteryClass(port=_port, baud=baud, address=_bms_address)
-                    battery.set_can_transport_interface(can_transport_interface)
-                    if battery.test_connection() and battery.validate_data():
-                        logger.info("-- Connection established to " + battery.__class__.__name__)
-                        return battery
+                    battery = try_test(test)
                 except KeyboardInterrupt:
                     return None
-                except Exception:
-                    (
-                        exception_type,
-                        exception_object,
-                        exception_traceback,
-                    ) = sys.exc_info()
-                    file = exception_traceback.tb_frame.f_code.co_filename
-                    line = exception_traceback.tb_lineno
-                    logger.error("Non blocking exception occurred: " + f"{repr(exception_object)} of type {exception_type} in {file} line #{line}")
-                    # Ignore any malfunction test_function()
-                    pass
+                if battery:
+                    bms_detection_cache[cache_key] = battery.__class__.__name__
+                    save_bms_detection_cache(bms_detection_cache)
+                    return battery
             retry += 1
             sleep(0.5)
 
@@ -346,7 +465,39 @@ def main():
         else:
             ble_address = sys.argv[2]
 
-            if port == "Jkbms_Ble":
+            # Arrange the BLE stack FIRST: this decides whether the box's
+            # shared connection manager or this repo's ext/ble copies end up
+            # on sys.path. Unconditional and above the option below, because
+            # the driver needs an importable bleak whether or not the
+            # connection manager is enabled or even installed.
+            from ble_stack import ensure_ble_stack
+            from utils import BLUETOOTH_CONNECTION_MANAGER_DIR
+
+            ensure_ble_stack(BLUETOOTH_CONNECTION_MANAGER_DIR)
+
+            # Must run before the BMS modules below are imported: they (and
+            # utils_ble) capture `from bleak import BleakClient` at import
+            # time, and only pick up the connection manager's routed client
+            # if it is already installed.
+            from utils_ble_manager import install_ble_connection_manager
+
+            install_ble_connection_manager(ble_address)
+
+            # After the install, never before: utils_ble imports bleak at
+            # module scope, and the catcher has to be in place first.
+            # Make the configured adapters durable before anything connects:
+            # a name that resolves to a readable MAC is written back to the
+            # config, because the number can be handed to a different radio
+            # by the next reboot while the name stays put.
+            from utils_ble import pin_adapters_by_mac
+
+            pin_adapters_by_mac()
+
+            if port == "HumsiENK_Ble":
+                # noqa: F401 --> ignore flake "imported but unused" error
+                from bms.humsienk_ble import HumsiENK_Ble  # noqa: F401
+
+            elif port == "Jkbms_Ble":
                 # noqa: F401 --> ignore flake "imported but unused" error
                 from bms.jkbms_ble import Jkbms_Ble  # noqa: F401
 
@@ -362,10 +513,6 @@ def main():
                 # noqa: F401 --> ignore flake "imported but unused" error
                 from bms.lltjbd_ble import LltJbd_Ble  # noqa: F401
 
-            elif port == "HumsiENK_Ble":
-                # noqa: F401 --> ignore flake "imported but unused" error
-                from bms.humsienk_ble import HumsiENK_Ble  # noqa: F401
-
             elif port == "Xdzn_Ble":
                 # noqa: F401 --> ignore flake "imported but unused" error
                 from bms.xdzn_ble import Xdzn_Ble  # noqa: F401
@@ -379,7 +526,7 @@ def main():
             class_ = eval(port)
 
             # do not remove ble_ prefix, since the dbus service cannot be only numbers
-            testbms = class_("ble_" + ble_address.replace(":", "").lower(), 9600, ble_address)
+            testbms = with_fallback(class_("ble_" + ble_address.replace(":", "").lower(), 9600, ble_address))
 
             if testbms.test_connection():
                 logger.info("-- Connection established to " + testbms.__class__.__name__)
@@ -397,12 +544,40 @@ def main():
             logger.error(">>> Bluetooth address is missing in the command line arguments")
             exit_driver(None, None, 1)
         else:
-            from bms.generic_aiobmsble import Generic_AioBmsBle  # noqa: F401
-
             ble_address = sys.argv[2]
 
+            # Arrange the BLE stack FIRST: this decides whether the box's
+            # shared connection manager or this repo's ext/ble copies end up
+            # on sys.path. Unconditional and above the option below, because
+            # the driver needs an importable bleak whether or not the
+            # connection manager is enabled or even installed.
+            from ble_stack import ensure_ble_stack
+            from utils import BLUETOOTH_CONNECTION_MANAGER_DIR
+
+            ensure_ble_stack(BLUETOOTH_CONNECTION_MANAGER_DIR)
+
+            # Before the aiobmsble import chain, for the same reason as above.
+            # aiobmsble is the main beneficiary: its BaseBMS._connect is
+            # @final and owns its clients, so the connection manager is the
+            # only way to route or coordinate its connections.
+            from utils_ble_manager import install_ble_connection_manager
+
+            install_ble_connection_manager(ble_address)
+
+            # After the install, never before: utils_ble imports bleak at
+            # module scope, and the catcher has to be in place first.
+            # Make the configured adapters durable before anything connects:
+            # a name that resolves to a readable MAC is written back to the
+            # config, because the number can be handed to a different radio
+            # by the next reboot while the name stays put.
+            from utils_ble import pin_adapters_by_mac
+
+            pin_adapters_by_mac()
+
+            from bms.generic_aiobmsble import Generic_AioBmsBle  # noqa: F401
+
             # do not remove ble_ prefix, since the dbus service cannot be only numbers
-            testbms = Generic_AioBmsBle(port.replace("aiobmsble_", ""), None, ble_address)
+            testbms = with_fallback(Generic_AioBmsBle(port.replace("aiobmsble_", ""), None, ble_address))
 
             if testbms.test_connection():
                 logger.info("-- Connection established to " + port)
@@ -506,7 +681,7 @@ def main():
             logger.info("MQTT topics: " + ", ".join(mqtt_topics))
 
             # do not remove mqtt_ prefix, since the dbus service cannot be only numbers
-            testbms = Generic_Mqtt("mqtt_0", None, mqtt_topics[0])
+            testbms = with_fallback(Generic_Mqtt("mqtt_0", None, mqtt_topics[0]))
 
             if testbms.test_connection():
                 logger.info("-- Connection established to " + testbms.__class__.__name__)
@@ -578,6 +753,13 @@ def main():
 
         # Calculate the initial values for the battery
         battery[key_address].set_calculated_data()
+
+        # Publish them immediately: setup_vedbus() registers the measured
+        # values (/Dc/0/Voltage, /Soc, cell voltages, ...) as None, and
+        # without this any consumer reading the service before the first
+        # poll tick gets None. The charge limits are still decided on that
+        # first tick, so /Info/MaxChargeVoltage reads None until then.
+        helper[key_address].publish_dbus()
 
     # get first key from battery dict
     first_key = list(battery.keys())[0]

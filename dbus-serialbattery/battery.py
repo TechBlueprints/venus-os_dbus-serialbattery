@@ -486,20 +486,27 @@ class Battery(ABC):
 
     def custom_name(self) -> str:
         """
-        Shown in the GUI under `Device -> Name`
-        Overwritten, if the user set a custom name via GUI
+        Shown in the GUI under `Device -> Name`. Empty by default so the GUI
+        falls back to ProductName (which is dynamic per boot). User-typed
+        names from the GUI are persisted by dbushelper.callback_custom_name
+        and override this default.
 
-        :return: the connection name
+        :return: the custom name (empty unless a subclass overrides)
         """
-        return "SerialBattery(" + self.type + ")"
+        return ""
 
     def product_name(self) -> str:
         """
-        Shown in the GUI under `Device -> Product`
+        Shown in the GUI under `Device -> Product`. Combines the BMS unique
+        identifier and the serial-port basename so the label stays
+        informative across USB renumbering. Subclasses can override if the
+        port is not a /dev path (e.g. BLE, MQTT).
 
-        :return: the connection name
+        :return: the product name
         """
-        return "SerialBattery(" + self.type + ")"
+        uid = self.unique_identifier()
+        iface = self.port.rsplit("/", 1)[-1] if self.port else ""
+        return f"SerialBattery {uid} @ {iface} ({self.type})"
 
     def use_callback(self, callback: Callable) -> bool:
         """
@@ -594,12 +601,6 @@ class Battery(ABC):
         else:
             self.control_voltage = round(self.max_battery_voltage, 2)
             self.charge_mode = "Keep always max voltage"
-
-        # If battery is actively discharging, override the charge mode label
-        # so the UI reflects the actual state instead of showing a misleading
-        # charging label (e.g. "Bulk") while the battery is being drained.
-        if self.current is not None and self.current < 0:
-            self.charge_mode = "Discharging"
 
     def soc_calculation(self) -> float:
         """
@@ -937,7 +938,7 @@ class Battery(ABC):
                             self.soc_calc_capacity_remain = self.capacity
                             self.soc_calc_reset_start_time = None
 
-                    elif self.charge_mode.startswith("Float Transition"):
+                    elif self.charge_mode is not None and self.charge_mode.startswith("Float Transition"):
                         elapsed_time = current_time - self.transition_start_time
                         # Voltage reduction per second
                         voltage_reduction = min(
@@ -2158,6 +2159,18 @@ class Battery(ABC):
             line = exception_traceback.tb_lineno
             logger.error(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
             logger.error("External current sensor setup failed, fallback to internal sensor")
+
+    def get_voltage(self) -> Union[float, None]:
+        """
+        Get the voltage of the battery.
+
+        Accessor symmetry with get_current(), get_soc() and get_temperature():
+        the published voltage goes through a getter, so it can be sourced from
+        somewhere other than the raw BMS attribute.
+
+        :return: The voltage
+        """
+        return self.voltage
 
     def get_current(self) -> Union[float, None]:
         """

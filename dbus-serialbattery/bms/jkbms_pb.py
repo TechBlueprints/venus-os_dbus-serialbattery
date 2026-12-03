@@ -4,7 +4,7 @@
 # Added by https://github.com/KoljaWindeler
 
 from battery import Battery, Cell
-from utils import BATTERY_ADDRESSES, SOC_CALCULATION, logger
+from utils import BATTERY_ADDRESSES, SOC_CALCULATION, logger, capture_raw_data
 from struct import unpack_from
 import serial
 import sys
@@ -273,9 +273,14 @@ class Jkbms_pb(Battery):
             sw_version = status_data[30:37].decode("utf-8").split("\x00", 1)[0]  # 8 chars
             bms_version = hw_version + " / " + sw_version
 
-            # if we have an older hardware older as 19A (starting with 19A the FW supports the heating temperature setting)
-            # we use the old behavior by using the Bat Charge Under Temperature and Reset value
-            if hw_version > "15A":
+            # hardware newer than 15A and 15A with fw >= 15.41 support the dedicated heating temperature setting
+            # older combinations fall back to the Bat Charge Under Temperature and Reset value
+            try:
+                sw_version_tuple = tuple(int(part) for part in sw_version.split("."))
+            except ValueError:
+                sw_version_tuple = ()
+
+            if hw_version > "15A" or (hw_version == "15A" and sw_version_tuple >= (15, 41)):
                 self.heater_temperature_start = TMPStartHeating
                 self.heater_temperature_stop = TMPStopHeating
             else:
@@ -287,7 +292,7 @@ class Jkbms_pb(Battery):
 
             ODDRunTime = unpack_from("<I", status_data, 38)[0]  # 1 unit32 # runtime of the system in seconds
             PWROnTimes = unpack_from("<I", status_data, 42)[0]  # 1 unit32 # how many startups the system has done
-            serial_nr = status_data[46:61].decode("utf-8").split("\x00", 1)[0]  # serialnumber 16 chars max
+            serial_nr = status_data[46:61].decode("utf-8").split("\x00", 1)[0].strip()  # serialnumber 16 chars max
             usrData = status_data[102:117].decode("utf-8").split("\x00", 1)[0]  # usrData 16 chars max
             pin = status_data[118:133].decode("utf-8").split("\x00", 1)[0]  # pin 16 chars max
             usrData2 = status_data[134:149].decode("utf-8").split("\x00", 1)[0]  # usrData 2 16 chars max
@@ -434,9 +439,11 @@ class Jkbms_pb(Battery):
 
     def unique_identifier(self) -> str:
         """
-        Used to identify a BMS when multiple BMS are connected
+        Used to identify a BMS when multiple BMS are connected. Falls back
+        to the bus address (each BMS on the RS485 bus has a unique one)
+        until the serial number is parsed from the 'about' frame.
         """
-        return self.unique_identifier_tmp
+        return self.unique_identifier_tmp or ("0x" + self.address.hex())
 
     def get_balancing(self):
         return 1 if self.balancing else 0
@@ -534,6 +541,7 @@ class Jkbms_pb(Battery):
 
         modbus_msg = self.address + command + self.modbusCrc(self.address + command)
         ser.write(modbus_msg)
+        capture_raw_data(ser.port, "tx", modbus_msg)
         ser.flush()
         Jkbms_pb._last_command_time = time.monotonic()
 
@@ -569,6 +577,7 @@ class Jkbms_pb(Battery):
                 else:
                     time.sleep(0.005)
 
+        capture_raw_data(ser.port, "rx", data)
         return data
 
     def _validate_response(self, data, command):

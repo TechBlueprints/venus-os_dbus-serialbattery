@@ -2,7 +2,10 @@
 # Standard library imports
 import bisect
 import configparser
+import json
 import logging
+import logging.handlers
+import re
 import sys
 from pathlib import Path
 from struct import Struct, unpack_from
@@ -14,7 +17,7 @@ import serial
 import time
 
 # CONSTANTS
-DRIVER_VERSION: str = "2.1.20260515dev"
+DRIVER_VERSION: str = "2.1.20260729dev"
 """
 current version of the driver
 """
@@ -36,11 +39,13 @@ logger = logging.getLogger("SerialBattery")
 
 PATH_CONFIG_DEFAULT: str = "config.default.ini"
 PATH_CONFIG_USER: str = "config.ini"
+PATH_BMS_DETECTION_CACHE: str = "bms_detection_cache.json"
 
 config = configparser.ConfigParser()
 path = Path(__file__).parents[0]
 default_config_file_path = str(path.joinpath(PATH_CONFIG_DEFAULT).absolute())
 custom_config_file_path = str(path.joinpath(PATH_CONFIG_USER).absolute())
+bms_detection_cache_file_path = str(path.joinpath(PATH_BMS_DETECTION_CACHE).absolute())
 try:
     config.read([default_config_file_path, custom_config_file_path])
 
@@ -256,8 +261,33 @@ CURRENT_CORRECTION: bool = CURRENT_REPORTED_BY_BMS != CURRENT_MEASURED_BY_USER
 # --------- Bluetooth BMS ---------
 BLUETOOTH_USE_POLLING = get_bool_from_config("DEFAULT", "BLUETOOTH_USE_POLLING")
 BLUETOOTH_FORCE_RESET_BLE_STACK = get_bool_from_config("DEFAULT", "BLUETOOTH_FORCE_RESET_BLE_STACK")
-BLUETOOTH_DIRECT_CONNECT = get_bool_from_config("DEFAULT", "BLUETOOTH_DIRECT_CONNECT")
-BLUETOOTH_PREFERRED_ADAPTER: str = config["DEFAULT"].get("BLUETOOTH_PREFERRED_ADAPTER", "auto")
+BLUETOOTH_CONNECTION_BACKEND: str = config["DEFAULT"]["BLUETOOTH_CONNECTION_BACKEND"].strip()
+# Bluetooth adapters (hciX) to use for BLE BMS connections. A plain hciX entry
+# joins the shared pool, an entry of the form MAC@hciX pins that device to that
+# adapter. Empty list = use the system default adapter.
+BLUETOOTH_ADAPTERS: List[str] = get_list_from_config("DEFAULT", "BLUETOOTH_ADAPTERS", str)
+# Refuse to connect at all when none of a battery's configured adapters are
+# present, instead of falling back to whatever is. See config.default.ini.
+BLUETOOTH_ADAPTER_PIN_STRICT: bool = get_bool_from_config("DEFAULT", "BLUETOOTH_ADAPTER_PIN_STRICT")
+# Folder holding a shared bleak-connection-manager install (its src/ and
+# ext/ are added to sys.path when present). Empty means never look, which
+# is the default: a box without a shared install runs plain vendored bleak.
+BLUETOOTH_CONNECTION_MANAGER_DIR: str = config["DEFAULT"]["BLUETOOTH_CONNECTION_MANAGER_DIR"].strip()
+# Fleet policy: force bleak's StartNotify path. AcquireNotify is the only path
+# that reaches the BlueZ 5.72 notify_io double-free, so it is never allowed.
+BLUETOOTH_CONNECTION_MANAGER_FORCE_START_NOTIFY: bool = get_bool_from_config("DEFAULT", "BLUETOOTH_CONNECTION_MANAGER_FORCE_START_NOTIFY")
+# Opt-in: route every bleak client in this process through the shared
+# bleak-connection-manager (claim-aware adapter selection, link slots,
+# connection parameter tuning), coordinated across processes via /run/bt-claims
+BLUETOOTH_CONNECTION_MANAGER: bool = get_bool_from_config("DEFAULT", "BLUETOOTH_CONNECTION_MANAGER")
+# Established-link capacity per adapter, hciX:N entries; only used with
+# BLUETOOTH_CONNECTION_MANAGER = True, and an uncapped adapter is never gated
+BLUETOOTH_CONNECTION_MANAGER_LINK_CAPS: List[str] = get_list_from_config("DEFAULT", "BLUETOOTH_CONNECTION_MANAGER_LINK_CAPS", str)
+# Also rebind bleak.BleakScanner to the catcher's adapter-bound scanner
+BLUETOOTH_CONNECTION_MANAGER_WRAP_SCANNER: bool = get_bool_from_config("DEFAULT", "BLUETOOTH_CONNECTION_MANAGER_WRAP_SCANNER")
+# Reject connections whose GATT discovery comes back empty (phantom links),
+# tolerating chips that register their vendor services late
+BLUETOOTH_CONNECTION_MANAGER_VALIDATION: bool = get_bool_from_config("DEFAULT", "BLUETOOTH_CONNECTION_MANAGER_VALIDATION")
 
 # --------- Daisy Chain Configuration (Multiple BMS on one cable) ---------
 BATTERY_ADDRESSES: list = get_list_from_config("DEFAULT", "BATTERY_ADDRESSES", str)
@@ -306,10 +336,50 @@ EXTERNAL_SENSOR_DBUS_PATH_CURRENT: Union[str, None] = config["DEFAULT"]["EXTERNA
 EXTERNAL_SENSOR_DBUS_PATH_SOC: Union[str, None] = config["DEFAULT"]["EXTERNAL_SENSOR_DBUS_PATH_SOC"] or None
 
 
+# --------- Fallback Sensor ---------
+FALLBACK_SENSOR_DBUS_DEVICE: Union[str, None] = config["DEFAULT"]["FALLBACK_SENSOR_DBUS_DEVICE"] or None
+FALLBACK_SENSOR_DBUS_PATH_VOLTAGE: Union[str, None] = config["DEFAULT"]["FALLBACK_SENSOR_DBUS_PATH_VOLTAGE"] or None
+FALLBACK_SENSOR_DBUS_PATH_CURRENT: Union[str, None] = config["DEFAULT"]["FALLBACK_SENSOR_DBUS_PATH_CURRENT"] or None
+FALLBACK_SENSOR_DBUS_PATH_TEMPERATURE: Union[str, None] = config["DEFAULT"]["FALLBACK_SENSOR_DBUS_PATH_TEMPERATURE"] or None
+FALLBACK_SENSOR_DBUS_PATH_SOC: Union[str, None] = config["DEFAULT"]["FALLBACK_SENSOR_DBUS_PATH_SOC"] or None
+FALLBACK_BMS_CABLE_WARN_MINUTES: float = get_float_from_config("DEFAULT", "FALLBACK_BMS_CABLE_WARN_MINUTES", 10)
+FALLBACK_SHUNT_SOC_SYNC_MARGIN: float = get_float_from_config("DEFAULT", "FALLBACK_SHUNT_SOC_SYNC_MARGIN", 1.5)
+FALLBACK_SAFE_CELL_VOLTAGE_MIN: float = get_float_from_config("DEFAULT", "FALLBACK_SAFE_CELL_VOLTAGE_MIN")
+FALLBACK_SAFE_CELL_VOLTAGE_MAX: float = get_float_from_config("DEFAULT", "FALLBACK_SAFE_CELL_VOLTAGE_MAX")
+
+
 # Common configuration checks
 check_config_issue(
     SOC_CALCULATION and EXTERNAL_SENSOR_DBUS_PATH_SOC is not None,
     "SOC_CALCULATION and EXTERNAL_SENSOR_DBUS_PATH_SOC are both enabled. This will lead to a conflict. Please disable one of them in the configuration.",
+)
+
+check_config_issue(
+    FALLBACK_SENSOR_DBUS_DEVICE is None
+    and (
+        FALLBACK_SENSOR_DBUS_PATH_VOLTAGE is not None
+        or FALLBACK_SENSOR_DBUS_PATH_CURRENT is not None
+        or FALLBACK_SENSOR_DBUS_PATH_TEMPERATURE is not None
+        or FALLBACK_SENSOR_DBUS_PATH_SOC is not None
+    ),
+    "FALLBACK_SENSOR_DBUS_PATH_* is set but FALLBACK_SENSOR_DBUS_DEVICE is empty. "
+    "The fallback sensor requires a device to read the paths from. Please check the configuration.",
+)
+
+check_config_issue(
+    FALLBACK_SENSOR_DBUS_DEVICE is not None and BLOCK_ON_DISCONNECT,
+    "FALLBACK_SENSOR_DBUS_DEVICE and BLOCK_ON_DISCONNECT are both enabled. "
+    "Fallback mode is not entered when BLOCK_ON_DISCONNECT is active. Please disable one of them in the configuration.",
+)
+
+check_config_issue(
+    (FALLBACK_SAFE_CELL_VOLTAGE_MIN > 0) != (FALLBACK_SAFE_CELL_VOLTAGE_MAX > 0),
+    "FALLBACK_SAFE_CELL_VOLTAGE_MIN and FALLBACK_SAFE_CELL_VOLTAGE_MAX must be set together. Please check the configuration.",
+)
+
+check_config_issue(
+    FALLBACK_SAFE_CELL_VOLTAGE_MIN > 0 and FALLBACK_SAFE_CELL_VOLTAGE_MAX > 0 and FALLBACK_SAFE_CELL_VOLTAGE_MIN >= FALLBACK_SAFE_CELL_VOLTAGE_MAX,
+    "FALLBACK_SAFE_CELL_VOLTAGE_MIN is greater or equal to FALLBACK_SAFE_CELL_VOLTAGE_MAX. Please check the configuration.",
 )
 
 
@@ -534,7 +604,7 @@ Poll interval in milliseconds
 """
 PUBLISH_CONFIG_VALUES: bool = get_bool_from_config("DEFAULT", "PUBLISH_CONFIG_VALUES")
 PUBLISH_BATTERY_DATA_AS_JSON: bool = get_bool_from_config("DEFAULT", "PUBLISH_BATTERY_DATA_AS_JSON")
-BATTERY_CELL_DATA_FORMAT: int = get_int_from_config("DEFAULT", "BATTERY_CELL_DATA_FORMAT", 3)
+BATTERY_CELL_DATA_FORMAT: int = get_int_from_config("DEFAULT", "BATTERY_CELL_DATA_FORMAT")
 MIDPOINT_ENABLE: bool = get_bool_from_config("DEFAULT", "MIDPOINT_ENABLE")
 TEMPERATURE_SOURCE_BATTERY: List[int] = get_list_from_config("DEFAULT", "TEMPERATURE_SOURCE_BATTERY", int)
 TEMPERATURE_1_NAME: str = config["DEFAULT"]["TEMPERATURE_1_NAME"]
@@ -554,7 +624,6 @@ TEMPERATURE_4_ADJUST: List[float] = get_list_from_config("DEFAULT", "TEMPERATURE
 TEMPERATURE_MOS_ADJUST: List[float] = get_list_from_config("DEFAULT", "TEMPERATURE_MOS_ADJUST", float)
 GUI_PARAMETERS_SHOW_ADDITIONAL_INFO: bool = get_bool_from_config("DEFAULT", "GUI_PARAMETERS_SHOW_ADDITIONAL_INFO")
 TELEMETRY: bool = get_bool_from_config("DEFAULT", "TELEMETRY")
-LOG_DBUS_UPDATES: bool = get_bool_from_config("DEFAULT", "LOG_DBUS_UPDATES")
 
 
 # --------- Voltage drop ---------
@@ -596,6 +665,11 @@ MQTT_TLS_PATH_TO_CA: str = config["DEFAULT"]["MQTT_TLS_PATH_TO_CA"]
 MQTT_TLS_INSECURE: bool = get_bool_from_config("DEFAULT", "MQTT_TLS_INSECURE")
 MQTT_USERNAME: str = config["DEFAULT"]["MQTT_USERNAME"]
 MQTT_PASSWORD: str = config["DEFAULT"]["MQTT_PASSWORD"]
+
+# --------- Raw BMS data capture (for troubleshooting) ---------
+CAPTURE_RAW_DATA: bool = get_bool_from_config("DEFAULT", "BMS_CAPTURE_RAW_DATA")
+CAPTURE_RAW_DATA_MAX_SIZE_MB: int = get_int_from_config("DEFAULT", "BMS_CAPTURE_RAW_DATA_MAX_SIZE_MB", 5)
+CAPTURE_RAW_DATA_BACKUP_COUNT: int = get_int_from_config("DEFAULT", "BMS_CAPTURE_RAW_DATA_BACKUP_COUNT", 3)
 
 
 # FUNCTIONS
@@ -724,6 +798,48 @@ def bytearray_to_string(data: bytearray) -> str:
     return "".join(f"\\x{byte:02x}" for byte in data)
 
 
+def get_bms_detection_cache_key(port: str, address: bytearray = None) -> str:
+    """
+    Build the cache key used to store/look up the last detected BMS type for a port.
+    A port can host more than one BMS (BATTERY_ADDRESSES, CAN), so the bus address
+    - if any - is appended to keep those entries separate.
+
+    :param port: The port the BMS is connected to
+    :param address: The Modbus/CAN address of the BMS, if any
+    :return: The cache key
+    """
+    return port if not address else f"{port}#{bytearray_to_string(address)}"
+
+
+def load_bms_detection_cache() -> dict:
+    """
+    Load the cache that stores the last detected BMS type per port.
+    Returns an empty dict if the cache file does not exist or is invalid.
+
+    :return: Dictionary of cache key to BMS class name
+    """
+    try:
+        with open(bms_detection_cache_file_path, "r") as file:
+            data = json.load(file)
+            return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_bms_detection_cache(cache: dict) -> None:
+    """
+    Persist the cache that stores the last detected BMS type per port.
+
+    :param cache: Dictionary of cache key to BMS class name
+    :return: None
+    """
+    try:
+        with open(bms_detection_cache_file_path, "w") as file:
+            json.dump(cache, file)
+    except OSError as error_message:
+        logger.warning(f"Could not save BMS detection cache: {error_message}")
+
+
 def get_connection_error_message(battery_online: bool, suffix: str = None) -> None:
     """
     This method is used to check if the connection to the BMS is successful.
@@ -752,6 +868,150 @@ def generate_unique_identifier(port: str, address) -> str:
     :return: Unique identifier
     """
     return str(port).replace("/dev/", "") + "__" + (bytearray_to_string(address).replace("\\", "0") if address is not None else "0x01")
+
+
+# --------- Raw BMS data capture (for troubleshooting) ---------
+_capture_loggers: dict = {}
+_capture_last_time: dict = {}
+_capture_dir = path.joinpath("capture")
+
+
+def _capture_id(port: Any) -> str:
+    """
+    Turn a port/address (e.g. "/dev/ttyUSB0", a BLE MAC, a CAN interface name) into a filesystem-safe id.
+
+    :param port: Port, address or other connection identifier of the BMS
+    :return: Filesystem-safe id
+    """
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(port)) or "unknown"
+
+
+def _get_capture_logger(capture_id: str) -> logging.Logger:
+    """
+    Get (or lazily create) the rotating JSON Lines logger used to capture raw/decoded data for one BMS.
+
+    :param capture_id: Filesystem-safe id, see _capture_id()
+    :return: Logger writing to capture/<capture_id>.jsonl
+    """
+    if capture_id not in _capture_loggers:
+        cap_logger = logging.getLogger(f"SerialBattery.capture.{capture_id}")
+        cap_logger.setLevel(logging.INFO)
+        cap_logger.propagate = False
+        if not cap_logger.handlers:
+            _capture_dir.mkdir(exist_ok=True)
+            handler = logging.handlers.RotatingFileHandler(
+                str(_capture_dir.joinpath(f"{capture_id}.jsonl")),
+                maxBytes=CAPTURE_RAW_DATA_MAX_SIZE_MB * 1024 * 1024,
+                backupCount=CAPTURE_RAW_DATA_BACKUP_COUNT,
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            cap_logger.addHandler(handler)
+        _capture_loggers[capture_id] = cap_logger
+    return _capture_loggers[capture_id]
+
+
+def _capture_serialize(value: Any) -> Any:
+    """
+    Recursively reduce a value to something JSON serializable for the capture log.
+    Objects that look like battery.Cell (duck-typed via .voltage/.balance) are unwrapped to a dict,
+    everything else that isn't a plain primitive/list/dict is replaced by its type name so that
+    non-serializable internals (serial ports, BLE clients, ...) never break the capture.
+
+    :param value: Value to serialize
+    :return: JSON-serializable representation of the value
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if hasattr(value, "voltage") and hasattr(value, "balance"):
+        return {"voltage": value.voltage, "balance": value.balance}
+    if isinstance(value, dict):
+        return {str(k): _capture_serialize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_capture_serialize(v) for v in value]
+    return f"<{type(value).__name__}>"
+
+
+def capture_raw_data(port: Any, direction: str, data: Any) -> None:
+    """
+    Append a raw tx/rx record to the capture log for this BMS connection, if BMS_CAPTURE_RAW_DATA is enabled.
+    No-op (and virtually free) when disabled.
+
+    :param port: Port, address or other connection identifier of the BMS
+    :param direction: "tx" for data sent to the BMS, "rx" for data received from it
+    :param data: Raw bytes (or any other request/response payload, e.g. Modbus registers or a CAN frame)
+    """
+    if not CAPTURE_RAW_DATA or not data:
+        return
+    try:
+        record = {
+            "t": time.time(),
+            "dir": direction,
+            "raw": data.hex() if isinstance(data, (bytes, bytearray)) else _capture_serialize(data),
+        }
+        _get_capture_logger(_capture_id(port)).info(json.dumps(record))
+    except Exception:
+        logger.exception("capture_raw_data exception")
+
+
+def capture_decoded_data(port: Any, duration: float, success: bool, battery_obj: object) -> None:
+    """
+    Append a decoded-data + timing record to the capture log for this BMS connection, if
+    BMS_CAPTURE_RAW_DATA is enabled. No-op (and virtually free) when disabled.
+
+    :param port: Port, address or other connection identifier of the BMS
+    :param duration: How long the refresh_data() call took, in seconds
+    :param success: Whether refresh_data() reported success
+    :param battery_obj: The battery instance to snapshot (its __dict__ is serialized)
+    """
+    if not CAPTURE_RAW_DATA:
+        return
+    try:
+        capture_id = _capture_id(port)
+        now = time.time()
+        dt_since_last = now - _capture_last_time.get(capture_id, now)
+        _capture_last_time[capture_id] = now
+        record = {
+            "t": now,
+            "dir": "decoded",
+            "dt_since_last": round(dt_since_last, 3),
+            "duration_ms": round(duration * 1000, 1),
+            "success": success,
+            "decoded": _capture_serialize(vars(battery_obj)),
+        }
+        _get_capture_logger(capture_id).info(json.dumps(record))
+    except Exception:
+        logger.exception("capture_decoded_data exception")
+
+
+def wrap_modbus_capture(instrument: object, port: Any) -> object:
+    """
+    Wrap a minimalmodbus.Instrument's read_* methods so each call (register/address requested and the
+    value returned) is appended to the raw capture log, if BMS_CAPTURE_RAW_DATA is enabled. Modbus
+    abstracts away the wire bytes, so the request/response at the register level is the earliest point
+    "raw-ish" data is available without patching the vendored ext/minimalmodbus.py library.
+    No-op (returns the instrument unchanged) when disabled.
+
+    :param instrument: A minimalmodbus.Instrument instance
+    :param port: Port, address or other connection identifier of the BMS
+    :return: The same instrument, with read_* methods wrapped if capturing is enabled
+    """
+    if not CAPTURE_RAW_DATA:
+        return instrument
+
+    def make_wrapper(name: str, func: Callable) -> Callable:
+        def wrapper(*args, **kwargs):
+            result = func(*args, **kwargs)
+            capture_raw_data(port, "rx", {"call": name, "args": args, "result": result})
+            return result
+
+        return wrapper
+
+    for method_name in ("read_register", "read_registers", "read_long", "read_string", "read_bit", "read_float"):
+        if hasattr(instrument, method_name):
+            setattr(instrument, method_name, make_wrapper(method_name, getattr(instrument, method_name)))
+    return instrument
 
 
 def open_serial_port(port: str, baud: int) -> Union[serial.Serial, None]:
@@ -798,6 +1058,7 @@ def read_serialport_data(
     try:
         ser.reset_input_buffer()
         ser.write(request)
+        capture_raw_data(ser.port, "tx", request)
 
         length_struct = Struct(">" + payload_length_size)
         if length_fixed is None:
@@ -822,6 +1083,7 @@ def read_serialport_data(
 
             # Check if we have the complete message
             if payload_length is not None and len(data) >= bytes_needed:
+                capture_raw_data(ser.port, "rx", data)
                 return data
 
             # Sleep to prevent busy-waiting
@@ -860,6 +1122,7 @@ def read_serialport_data_deprecated(
         ser.flushOutput()
         ser.flushInput()
         ser.write(command)
+        capture_raw_data(ser.port, "tx", command)
 
         if length_size.upper() == "B":
             length_byte_size = 1
@@ -903,6 +1166,7 @@ def read_serialport_data_deprecated(
                 get_connection_error_message(battery_online, "[len:" + str(len(data)) + "/" + str(length + length_check) + "]")
                 return False
 
+        capture_raw_data(ser.port, "rx", data)
         return data
 
     except serial.SerialException as e:
